@@ -333,8 +333,9 @@ impl Drop for CgroupGuard {
 /// Create the container cgroup **before** `clone` and open its `O_PATH` dirfd,
 /// so `clone3(CLONE_INTO_CGROUP)` can place the init in it at birth (spec
 /// `process-creation.md` §7.2) — avoiding the post-clone `cgroup.procs`
-/// migration. Honors the rootless ignore policy; returns the cgroup (if any)
-/// and the dirfd to pass to `spawn_init_with`.
+/// migration. Used only on the direct-placement path; the default path uses
+/// [`setup_cgroup`] after `clone`. Honors the rootless ignore policy; returns
+/// the cgroup (if any) and the dirfd to pass to `spawn_init_with`.
 fn prepare_cgroup(
     config: &Config,
     id: &str,
@@ -354,21 +355,34 @@ fn prepare_cgroup(
             return Err(e);
         }
     };
-    // Diagnostic/test toggle: force the post-clone migration path.
-    let dirfd = if std::env::var_os("CRAGE_NO_CINTO").is_some() {
-        None
-    } else {
-        match cgroup.open_dirfd() {
-            Ok(fd) => Some(fd),
-            Err(e) => {
-                log::warning(format_args!(
-                    "cgroup dirfd unavailable; init will be moved after clone: {e}"
-                ));
-                None
-            }
+    let dirfd = match cgroup.open_dirfd() {
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            log::warning(format_args!(
+                "cgroup dirfd unavailable; init will be moved after clone: {e}"
+            ));
+            None
         }
     };
     Ok((Some(cgroup), dirfd))
+}
+
+/// Create the container cgroup **after** `clone` (the previously-verified
+/// ordering; no direct placement). The caller moves the init into it via
+/// [`enter_cgroup_fallback`]. Honors the rootless ignore policy.
+fn setup_cgroup(config: &Config, id: &str) -> Result<Option<cgroups::Cgroup>> {
+    let cgroups_path = config
+        .linux
+        .as_ref()
+        .and_then(|l| l.cgroups_path.as_deref());
+    match cgroups::mode().and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode)) {
+        Ok(cgroup) => Ok(Some(cgroup)),
+        Err(e) if cgroups::Cgroup::can_ignore_errors(cgroups_path) => {
+            log::warning(format_args!("cgroup setup skipped: {e}"));
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Fallback when `CLONE_INTO_CGROUP` was not used: move the init into the
@@ -559,13 +573,43 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         unsafe { sys::geteuid() },
     )?;
 
-    // Create the cgroup before clone and pass its dirfd, so the init is born in
-    // it via clone3(CLONE_INTO_CGROUP) (spec process-creation.md §7.2), avoiding
-    // the post-clone cgroup.procs migration.
-    let (cgroup, cgroup_fd) = prepare_cgroup(config, &ctx.id)?;
-    crate::timing::mark("cgroup_mkdir");
+    // `clone3(CLONE_INTO_CGROUP)` direct placement is an EXPERIMENTAL opt-in
+    // path (`CRAGE_EXPERIMENTAL_CINTO=1`). It is not enabled by default: a full
+    // benchmark run reproduced an intermittent `write /proc/<pid>/setgroups:
+    // EPERM` with it (T028 regression, `tasks/REGRESSIONS.md`). Until the root
+    // cause is understood and re-verified under mixed workloads, the default is
+    // the previously-verified post-clone `cgroup.procs` move.
+    let use_cinto = std::env::var_os("CRAGE_EXPERIMENTAL_CINTO").is_some()
+        && std::env::var_os("CRAGE_NO_CINTO").is_none();
 
-    let spawned = spawn_init_with(&plan, Some(&setup), cgroup_fd, CloneStrategy::Auto, dummy_entry)?;
+    // Direct placement needs the cgroup dirfd before `clone`; the default path
+    // creates the cgroup after `clone` (`setup_cgroup`), its T027 ordering.
+    let (cgroup, cgroup_fd) = if use_cinto {
+        prepare_cgroup(config, &ctx.id)?
+    } else {
+        (None, None)
+    };
+    if use_cinto {
+        crate::timing::mark("cgroup_mkdir");
+    }
+    // Own the cgroup immediately so any failure below — including a failed
+    // spawn — destroys it via the guard and cannot leak it.
+    let mut cgroup_guard = CgroupGuard {
+        cgroup,
+        armed: true,
+    };
+
+    let spawned = match spawn_init_with(&plan, Some(&setup), cgroup_fd, CloneStrategy::Auto, dummy_entry) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            if let Some(fd) = cgroup_fd {
+                // SAFETY: closing the cgroup dirfd we opened.
+                unsafe { sys::close(fd) };
+            }
+            // `cgroup_guard` drops here and destroys the prepared cgroup.
+            return Err(e);
+        }
+    };
     if let Some(fd) = cgroup_fd {
         // SAFETY: closing the cgroup dirfd we opened.
         unsafe { sys::close(fd) };
@@ -575,17 +619,22 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
     let pid = spawned.pid;
     crate::timing::mark("create_spawn");
 
-    // If CLONE_INTO_CGROUP was not applied, move the init into the cgroup now.
-    if let Some(cg) = cgroup.as_ref() {
-        if !spawned.cgroup_applied {
+    if use_cinto {
+        // If direct placement was not applied, move the init into the cgroup.
+        if let Some(cg) = cgroup_guard.cgroup.as_ref() {
+            if !spawned.cgroup_applied {
+                enter_cgroup_fallback(config, cg, pid)?;
+            }
+        }
+    } else {
+        // Default: create + enter the cgroup after `clone` (T027 ordering).
+        cgroup_guard.cgroup = setup_cgroup(config, &ctx.id)?;
+        crate::timing::mark("cgroup_mkdir");
+        if let Some(cg) = cgroup_guard.cgroup.as_ref() {
             enter_cgroup_fallback(config, cg, pid)?;
         }
     }
     crate::timing::mark("cgroup_enter");
-    let mut cgroup_guard = CgroupGuard {
-        cgroup,
-        armed: true,
-    };
     let cgroup_path = cgroup_guard
         .cgroup
         .as_ref()
