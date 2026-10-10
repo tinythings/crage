@@ -13,6 +13,8 @@ extern "C" {
     pub fn kill(pid: i32, sig: i32) -> i32;
     /// Return the calling process id.
     pub fn getpid() -> i32;
+    /// Return the calling process's parent id.
+    pub fn getppid() -> i32;
     /// Return the effective user id.
     pub fn geteuid() -> u32;
     /// Return the effective group id.
