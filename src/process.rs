@@ -1412,4 +1412,25 @@ mod tests {
         }
         assert_eq!(best, 0, "child handshake allocated {best} times");
     }
+
+    #[test]
+    fn parse_fd_reads_decimal_names() {
+        assert_eq!(parse_fd(b"0\0"), Some(0));
+        assert_eq!(parse_fd(b"3\0"), Some(3));
+        assert_eq!(parse_fd(b"1024\0"), Some(1024));
+        assert_eq!(parse_fd(b"70000\0"), Some(70000));
+        assert_eq!(parse_fd(b".\0"), None);
+        assert_eq!(parse_fd(b"..\0"), None);
+        assert_eq!(parse_fd(b""), None);
+        assert_eq!(parse_fd(b"12x\0"), None);
+    }
+
+    #[test]
+    fn insertion_sort_orders_and_dedups_safely() {
+        let mut v = [1024, 3, 7, 3, 65536];
+        insertion_sort(&mut v);
+        assert_eq!(v, [3, 3, 7, 1024, 65536]);
+        let mut empty: [i32; 0] = [];
+        insertion_sort(&mut empty);
+    }
 }
