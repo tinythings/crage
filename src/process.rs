@@ -47,6 +47,9 @@ pub struct Spawned {
     pub pid: i32,
     /// Host end of the second sync socket.
     pub sync: SyncSocket,
+    /// True when the init was placed in `cgroup_fd` by
+    /// `clone3(CLONE_INTO_CGROUP)` (no post-clone move needed).
+    pub cgroup_applied: bool,
 }
 
 /// Error carried on the allocation-free child path (no heap `String`).
@@ -741,7 +744,15 @@ struct CloneArgs {
     cgroup: u64,
 }
 
-fn clone_process(flags: i32, cgroup_fd: Option<RawFd>, strategy: CloneStrategy) -> Result<i32> {
+/// Returns `(pid, cgroup_applied)`. `cgroup_applied` is true only when the
+/// child was placed in `cgroup_fd` by `clone3(CLONE_INTO_CGROUP)`; on any
+/// fallback the caller must move the child into the cgroup itself.
+fn clone_process(
+    flags: i32,
+    cgroup_fd: Option<RawFd>,
+    strategy: CloneStrategy,
+) -> Result<(i32, bool)> {
+    let want_cgroup = cgroup_fd.is_some();
     let try_clone3 = matches!(
         strategy,
         CloneStrategy::ForceClone3 | CloneStrategy::Auto
@@ -766,7 +777,7 @@ fn clone_process(flags: i32, cgroup_fd: Option<RawFd>, strategy: CloneStrategy) 
             ) as i32
         };
         if pid >= 0 {
-            return Ok(pid);
+            return Ok((pid, want_cgroup));
         }
         // Any clone3 error falls back to clone(2).
     }
@@ -786,7 +797,7 @@ fn clone_process(flags: i32, cgroup_fd: Option<RawFd>, strategy: CloneStrategy) 
     if pid < 0 {
         return Err(CrageError::new(sys::errno(), "clone"));
     }
-    Ok(pid)
+    Ok((pid, false))
 }
 
 // ---------------------------------------------------------------------------
@@ -881,7 +892,7 @@ pub fn spawn_init_inner(
     core::mem::forget(host);
     core::mem::forget(container);
 
-    let pid = clone_process(plan.first_clone_flags, cgroup_fd, strategy)?;
+    let (pid, cgroup_applied) = clone_process(plan.first_clone_flags, cgroup_fd, strategy)?;
     if let Some(out) = pid_out.as_deref_mut() {
         *out = pid;
     }
@@ -942,6 +953,7 @@ pub fn spawn_init_inner(
         return Ok(Spawned {
             pid: final_pid,
             sync,
+            cgroup_applied,
         });
     }
 
