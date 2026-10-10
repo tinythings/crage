@@ -106,6 +106,17 @@ pub fn run(args: &[OsString]) -> Result<u8> {
     };
     let cmd = cmd.to_string_lossy().into_owned();
     let rest = &args[i + 1..];
+
+    // Command-scoped executable isolation (security/CVE-2019-5736.md, T026).
+    // Only commands whose call path can enter container-controlled namespaces
+    // (create/run/exec) re-execute from a sealed anonymous image; host-only
+    // commands skip it. Unknown/new commands fail closed. On the already-cloned
+    // process this returns immediately; on the first invocation it replaces the
+    // image and never returns.
+    if commands::requires_executable_isolation(&cmd) {
+        crate::cloned_binary::ensure_cloned_binary(args)?;
+    }
+
     log::debug(format_args!("dispatching command `{cmd}`"));
     commands::dispatch(&global, &cmd, rest)
 }
