@@ -17,7 +17,7 @@
 #   VERBOSE      1 to dump raw samples to stderr
 #
 # crun 1.30.1 is the required baseline but cannot be built here (empty
-# libocispec submodule, git prohibited); see tasks/BLOCKERS.md#B009.
+# libocispec submodule, git prohibited); see ../../tasks/BLOCKERS.md#B009.
 
 set -eu
 

@@ -165,7 +165,7 @@ terminal, hooks and cgroup scenarios against a static busybox rootfs.
 
 ## Contributing
 
-See [`AGENTS.md`](AGENTS.md) for the project's implementation rules and conventions.
+See [`AGENTS.md`](../AGENTS.md) for the project's implementation rules and conventions.
 Run `cargo test` before submitting changes.
 
 ## License
