@@ -1249,3 +1249,43 @@ fn delete_removes_container_cgroup() {
     );
     assert!(!cgdir.exists(), "cgroup dir leaked after delete: {cgdir:?}");
 }
+
+/// A `create` that fails during child setup (here: a bind mount with a
+/// nonexistent source) must not leak its prepared cgroup (T028 regression).
+#[test]
+fn failed_create_does_not_leak_cgroup() {
+    let Some(cg) = cgroup_v2_dir() else {
+        eprintln!("skipping: no readable cgroup v2 hierarchy");
+        return;
+    };
+    let dir = StateDir::new();
+    let bundle = dir.path().join("badm");
+    let rootfs = bundle.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    if std::fs::copy("/bin/busybox", rootfs.join("busybox")).is_err() {
+        return;
+    }
+    let config = r#"{"ociVersion":"1.0.0","process":{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","true"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false},"root":{"path":"rootfs","readonly":false},"mounts":[{"destination":"/mnt","type":"bind","source":"/no/such/source","options":["rbind"]}],"linux":{"namespaces":[{"type":"user"},{"type":"mount"}]}}"#;
+    std::fs::write(bundle.join("config.json"), config).unwrap();
+    let run_root = dir.path().join("run");
+    let id = "badm1";
+    let out = run(&[
+        "--root",
+        run_root.to_str().unwrap(),
+        "create",
+        "-b",
+        bundle.to_str().unwrap(),
+        id,
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "bad-mount create should fail: {out:?}"
+    );
+    let cgdir = cg.join(id);
+    assert!(
+        !cgdir.exists(),
+        "failed create leaked cgroup: {}",
+        cgdir.display()
+    );
+}
