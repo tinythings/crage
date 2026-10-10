@@ -62,7 +62,24 @@ fn run_helper(helper: &str, pid: i32, map: &str) -> std::result::Result<(), Stri
     }
 }
 
+/// Opt-in userns-mapping diagnostics (`CRAGE_DEBUG_USERNS=1`). Off by default;
+/// only runs on the parent (CLI) side, before the payload exec.
+fn userns_debug(args: std::fmt::Arguments) {
+    if std::env::var_os("CRAGE_DEBUG_USERNS").is_some() {
+        eprintln!("CRAGE_USERNS {args}");
+    }
+}
+
 fn deny_setgroups(pid: i32) -> Result<()> {
+    if std::env::var_os("CRAGE_DEBUG_USERNS").is_some() {
+        let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+        let before =
+            std::fs::read_to_string(format!("/proc/{pid}/setgroups")).unwrap_or_default();
+        userns_debug(format_args!(
+            "deny_setgroups pid={pid} /proc-exists={alive} setgroups-before={:?}",
+            before.trim()
+        ));
+    }
     std::fs::write(format!("/proc/{pid}/setgroups"), b"deny").map_err(|e| {
         CrageError::new(
             e.raw_os_error().unwrap_or(0),
@@ -96,7 +113,13 @@ fn write_id_map(
     }
 
     let path = format!("/proc/{pid}/{map_name}");
-    match std::fs::write(&path, map) {
+    let first = std::fs::write(&path, map);
+    userns_debug(format_args!(
+        "write_id_map {map_name} pid={pid} map={:?} -> {:?}",
+        map.trim(),
+        first.as_ref().err().map(|e| e.raw_os_error().unwrap_or(0))
+    ));
+    match first {
         Ok(()) => Ok(()),
         Err(_) if is_single(mappings, host_id, container_id) => {
             if !skip_if_setgroups_denied || !*deny_already_done {
@@ -145,6 +168,11 @@ pub fn write_userns_maps(pid: i32, setup: Option<&UsernsSetup>) -> Result<()> {
         format_mappings(gid_mappings)
     };
 
+    userns_debug(format_args!(
+        "write_userns_maps pid={pid} uid_map={:?} gid_map={:?}",
+        uid_map.trim(),
+        gid_map.trim()
+    ));
     let mut deny_done = false;
     let skip_helper = setup.map(|s| s.skip_idmap_helpers).unwrap_or(false);
     write_id_map(
