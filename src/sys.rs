@@ -216,6 +216,8 @@ pub struct PollFd {
 
 /// `POLLIN`.
 pub const POLLIN: i16 = 1;
+/// `POLLPRI` (used for `cgroup.events`).
+pub const POLLPRI: i16 = 2;
 /// `POLLOUT`.
 pub const POLLOUT: i16 = 4;
 /// `POLLERR`.
