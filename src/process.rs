@@ -58,18 +58,202 @@ pub struct ChildError {
 
 pub type ChildResult<T> = core::result::Result<T, ChildError>;
 
-/// Close inherited file descriptors (`libcrun_close_inherited_fds`,
-/// `configuration.md` §7.5): everything with fd ≥ 3 except the descriptors the
-/// child still needs. Allocation-free.
-fn close_inherited_fds(keep: &[i32]) {
-    for raw in 3..=1024 {
-        if keep.contains(&raw) {
+/// Close every inherited descriptor `>= 3` except those listed in `keep`
+/// (`libcrun_close_inherited_fds`, `configuration.md` §7.5).
+///
+/// Linux `close_range(2)` closes the gaps between the (small, sparse) kept
+/// descriptors: O(number-of-kept) syscalls, any descriptor number, independent
+/// of `RLIMIT_NOFILE`. On kernels without `close_range` a `/proc/self/fd` scan
+/// closes the remainder without assuming a fixed upper bound.
+///
+/// Allocation-free and async-signal-safe (only raw syscalls and stack buffers),
+/// so it is valid on the post-`clone`/`fork` child path. Fails closed: if the
+/// descriptors cannot be enumerated the child must not continue. `keep` is
+/// sorted in place.
+pub(crate) fn close_inherited_fds(keep: &mut [i32]) -> ChildResult<()> {
+    insertion_sort(keep);
+    if close_gaps_with_close_range(keep)? {
+        return Ok(());
+    }
+    close_scan_proc_fd(keep)
+}
+
+/// Force the `/proc/self/fd` fallback path (test hook). Sorts `keep` in place.
+#[doc(hidden)]
+pub fn close_inherited_fds_fallback(keep: &mut [i32]) -> ChildResult<()> {
+    insertion_sort(keep);
+    close_scan_proc_fd(keep)
+}
+
+/// In-place insertion sort (stack only; the keep set is tiny).
+fn insertion_sort(v: &mut [i32]) {
+    let mut i = 1;
+    while i < v.len() {
+        let key = v[i];
+        let mut j = i;
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = key;
+        i += 1;
+    }
+}
+
+/// `close_range(first, last)` with `flags = 0`. Returns `Ok(false)` when the
+/// kernel does not implement `close_range` (caller falls back), `Ok(true)` on
+/// success, and `Err` on any other failure (fail closed).
+fn close_range(first: u32, last: u32) -> ChildResult<bool> {
+    if first > last {
+        return Ok(true);
+    }
+    // SAFETY: `close_range` takes three scalar arguments.
+    let r = unsafe {
+        sys::syscall(
+            sys::SYS_CLOSE_RANGE,
+            first as i64,
+            last as i64,
+            0i64,
+        )
+    };
+    if r < 0 {
+        let errno = sys::errno();
+        if errno == sys::ENOSYS || errno == sys::EINVAL {
+            return Ok(false);
+        }
+        return Err(ChildError {
+            errno,
+            msg: "close_range",
+        });
+    }
+    Ok(true)
+}
+
+/// Close `[3, u32::MAX]` minus `keep` by closing the gaps between the sorted
+/// keep values. `Ok(false)` means `close_range` is unavailable.
+fn close_gaps_with_close_range(keep: &[i32]) -> ChildResult<bool> {
+    let mut low: u32 = 3;
+    for &k in keep {
+        if k < 3 {
             continue;
         }
-        // SAFETY: best-effort close of an inherited descriptor.
-        unsafe {
-            sys::close(raw);
+        let ku = k as u32;
+        if ku < low {
+            continue;
         }
+        if ku > low && !close_range(low, ku - 1)? {
+            return Ok(false);
+        }
+        low = match ku.checked_add(1) {
+            Some(v) => v,
+            None => return Ok(true),
+        };
+    }
+    close_range(low, u32::MAX)
+}
+
+/// Fallback for kernels without `close_range`: enumerate `/proc/self/fd` with
+/// raw `getdents64` into a stack buffer and close every descriptor `>= 3` that
+/// is neither `keep` nor the directory fd. No fixed maximum; no heap.
+fn close_scan_proc_fd(keep: &[i32]) -> ChildResult<()> {
+    // SAFETY: fixed NUL-terminated path.
+    let dirfd = unsafe {
+        sys::open(
+            b"/proc/self/fd\0".as_ptr() as *const std::os::raw::c_char,
+            sys::O_RDONLY | sys::O_DIRECTORY | sys::O_CLOEXEC,
+            0,
+        )
+    };
+    if dirfd < 0 {
+        return Err(ChildError {
+            errno: sys::errno(),
+            msg: "open /proc/self/fd",
+        });
+    }
+    let mut buf = [0u8; 4096];
+    let mut batch = [0i32; 64];
+    loop {
+        // SAFETY: `buf` is a valid writable buffer; `dirfd` is an open dir.
+        let n = unsafe {
+            sys::syscall(
+                sys::SYS_GETDENTS64,
+                dirfd as i64,
+                buf.as_mut_ptr() as i64,
+                buf.len() as i64,
+            )
+        };
+        if n < 0 {
+            let errno = sys::errno();
+            if errno == sys::EINTR {
+                continue;
+            }
+            // SAFETY: closing the directory we opened.
+            unsafe { sys::close(dirfd) };
+            return Err(ChildError {
+                errno,
+                msg: "getdents64 /proc/self/fd",
+            });
+        }
+        if n == 0 {
+            break;
+        }
+        let total = n as usize;
+        let mut off = 0usize;
+        let mut bcount = 0usize;
+        // `struct linux_dirent64`: d_ino(8) d_off(8) d_reclen(2) d_type(1) name.
+        while off + 20 <= total {
+            let reclen =
+                u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 20 || off + reclen > total {
+                break;
+            }
+            if let Some(fd) = parse_fd(&buf[off + 19..off + reclen]) {
+                if fd >= 3 && fd != dirfd && !keep.contains(&fd) {
+                    if bcount == batch.len() {
+                        close_all(&batch[..bcount]);
+                        bcount = 0;
+                    }
+                    batch[bcount] = fd;
+                    bcount += 1;
+                }
+            }
+            off += reclen;
+        }
+        close_all(&batch[..bcount]);
+    }
+    // SAFETY: closing the directory we opened.
+    unsafe { sys::close(dirfd) };
+    Ok(())
+}
+
+fn close_all(fds: &[i32]) {
+    for &fd in fds {
+        // SAFETY: best-effort close of an enumerated descriptor.
+        unsafe {
+            sys::close(fd);
+        }
+    }
+}
+
+/// Parse a decimal descriptor name; `None` for `.`/`..` or malformed input.
+fn parse_fd(name: &[u8]) -> Option<i32> {
+    let mut value: i32 = 0;
+    let mut any = false;
+    for &b in name {
+        if b == 0 {
+            break;
+        }
+        if b.is_ascii_digit() {
+            value = value.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+            any = true;
+        } else {
+            return None;
+        }
+    }
+    if any {
+        Some(value)
+    } else {
+        None
     }
 }
 
@@ -851,7 +1035,7 @@ fn child_setup(
             keep[n] = term.pass_fd;
             n += 1;
         }
-        close_inherited_fds(&keep[..n]);
+        close_inherited_fds(&mut keep[..n])?;
     }
 
     // 1. PID/TIME namespaces that must be joined before the user namespace.
