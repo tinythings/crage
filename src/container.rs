@@ -339,12 +339,13 @@ fn setup_cgroup(config: &Config, id: &str, pid: i32) -> Result<Option<cgroups::C
         .linux
         .as_ref()
         .and_then(|l| l.cgroups_path.as_deref());
-    let result = cgroups::mode()
-        .and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode))
-        .and_then(|cgroup| {
-            cgroup.enter(pid)?;
-            Ok(cgroup)
-        });
+    let created = cgroups::mode().and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode));
+    crate::timing::mark("cgroup_mkdir");
+    let result = created.and_then(|cgroup| {
+        cgroup.enter(pid)?;
+        Ok(cgroup)
+    });
+    crate::timing::mark("cgroup_enter");
     match result {
         Ok(cgroup) => Ok(Some(cgroup)),
         Err(e) => {
@@ -459,6 +460,7 @@ pub fn create(ctx: &Context, config: &Config) -> Result<i32> {
 fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
     config.validate_for_create(false)?;
     status::validate_id(&ctx.id)?;
+    crate::timing::mark("create_begin");
 
     let terminal = config.process.as_ref().map(|p| p.terminal).unwrap_or(false);
     if terminal && ctx.detach && ctx.console_socket.is_none() {
@@ -532,8 +534,13 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
     drop(c1_child);
     drop(term_child);
     let pid = spawned.pid;
+    crate::timing::mark("create_spawn");
 
-    // Place the init in its cgroup (T014).
+    // Place the init in its cgroup (T014). NOTE (T028): a `clone3`-based
+    // pre-clone placement (`CLONE_INTO_CGROUP`) was investigated to avoid this
+    // post-clone `cgroup.procs` move, but combining it with `CLONE_NEWUSER`
+    // intermittently breaks the userns map writes (`setgroups`/`gid_map` EPERM),
+    // so the safe post-clone move is kept. See `tasks/T028-startup-latency.md`.
     let cgroup = setup_cgroup(config, &ctx.id, pid)?;
     let mut cgroup_guard = CgroupGuard {
         cgroup,
@@ -551,6 +558,7 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         kill_init(pid);
         return Err(e);
     }
+    crate::timing::mark("create_sync");
     drop(c1_host);
 
     // Terminal (T016): receive the PTY master from the init, then either hand
@@ -609,12 +617,14 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         external_descriptors: None,
     };
     status::write_status(&run_dir, &ctx.id, &st)?;
+    crate::timing::mark("create_status");
     if let Some(pid_file) = &ctx.pid_file {
         status::write_pid_file(pid_file, pid)?;
     }
     cgroup_guard.armed = false;
     guard.disarm();
     log::debug(format_args!("created container `{}` pid {pid}", ctx.id));
+    crate::timing::mark("create_end");
     Ok((pid, master))
 }
 
@@ -657,11 +667,13 @@ pub fn start(ctx: &Context) -> Result<()> {
 
 /// `run`: create + start; foreground waits and returns the payload exit status.
 pub fn run(ctx: &Context, config: &Config) -> Result<i32> {
+    crate::timing::mark("run_begin");
     // Become a subreaper *before* creating so a `must_fork` PID-namespace
     // grandchild is reparented to us and can be reaped here.
     crate::signals::set_subreaper();
 
     let (pid, master) = create_inner(ctx, config)?;
+    crate::timing::mark("run_after_create");
     if let Err(e) = start(ctx) {
         if let Some(m) = master {
             // SAFETY: closing an fd we own.
@@ -671,6 +683,7 @@ pub fn run(ctx: &Context, config: &Config) -> Result<i32> {
         let _ = std::fs::remove_dir_all(status::container_dir(&run_dir, &ctx.id));
         return Err(e);
     }
+    crate::timing::mark("run_after_start");
     if ctx.detach {
         return Ok(0);
     }
@@ -727,6 +740,7 @@ pub fn run(ctx: &Context, config: &Config) -> Result<i32> {
         }
     }
     crate::signals::restore();
+    crate::timing::mark("run_after_wait");
     Ok(main_status.map(crate::signals::exit_code).unwrap_or(1))
 }
 
