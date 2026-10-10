@@ -1230,6 +1230,60 @@ fn t_systemd_transient_scope() {
     let _ = child.wait();
 }
 
+/// The `/proc/self/fd` fallback must close arbitrary (sparse, high) descriptors
+/// while preserving the keep set and stdio. Runs in a forked child (single
+/// threaded harness) so it cannot disturb the test process.
+fn t_fd_fallback_closes_sparse_high_fds() {
+    const F_GETFD: i32 = 1;
+    // SAFETY: single-threaded harness.
+    let pid = unsafe { sys::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        // SAFETY: child path; raw syscalls only.
+        unsafe {
+            let src = sys::open(
+                b"/dev/null\0".as_ptr() as *const std::os::raw::c_char,
+                sys::O_RDONLY,
+                0,
+            );
+            if src < 0 {
+                sys::_exit(2);
+            }
+            for t in [100i32, 1024, 1025, 4096] {
+                sys::dup2(src, t);
+            }
+            let mut keep = [1024i32];
+            let ok = crage::process::close_inherited_fds_fallback(&mut keep).is_ok();
+            let open = |fd: i32| sys::fcntl(fd, F_GETFD, 0) >= 0;
+            let good = ok
+                && !open(100)
+                && open(1024)
+                && !open(1025)
+                && !open(4096)
+                && open(0)
+                && open(1)
+                && open(2);
+            sys::_exit(if good { 0 } else { 3 });
+        }
+    }
+    let mut status = 0i32;
+    let r = loop {
+        let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+        if r == pid {
+            break r;
+        }
+        if r < 0 && sys::errno() == sys::EINTR {
+            continue;
+        }
+        break r;
+    };
+    assert_eq!(r, pid, "waitpid");
+    assert!(
+        sys::wifexited(status) && sys::wexitstatus(status) == 0,
+        "fallback fd cleanup failed (status={status})"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
@@ -1278,6 +1332,7 @@ fn main() {
         t_seccomp_errno_ret_respected,
         t_terminal_winsize_copy,
         t_systemd_transient_scope,
+        t_fd_fallback_closes_sparse_high_fds,
     );
     if failures > 0 {
         eprintln!("{failures} engine test(s) failed");
