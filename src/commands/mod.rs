@@ -27,6 +27,18 @@ use crate::error::{CrageError, Result};
 use args::Command;
 use std::ffi::OsString;
 
+/// Whether the subcommand `name` must run from a sealed cloned image.
+///
+/// This is the single source of truth for command-scoped executable isolation
+/// (`security/CVE-2019-5736.md`). Commands not recognized here — including any
+/// future command — require isolation, so a new command cannot silently bypass
+/// the protection.
+pub fn requires_executable_isolation(name: &str) -> bool {
+    Command::from_name(name)
+        .map(Command::requires_isolation)
+        .unwrap_or(true)
+}
+
 /// Dispatch a subcommand. `argv` excludes the global options and the command
 /// name itself.
 pub fn dispatch(global: &Global, cmd: &str, argv: &[OsString]) -> Result<u8> {
