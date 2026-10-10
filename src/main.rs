@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    crage::timing::init();
 
     // Executable isolation is command-scoped and applied inside `cli::run`
     // (security/CVE-2019-5736.md, T026): only create/run/exec re-execute from a
