@@ -70,17 +70,73 @@ fn userns_debug(args: std::fmt::Arguments) {
     }
 }
 
+fn userns_debug_on() -> bool {
+    std::env::var_os("CRAGE_DEBUG_USERNS").is_some()
+}
+
+fn read_trim(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|e| format!("<err {}>", e.raw_os_error().unwrap_or(0)))
+}
+
+/// Snapshot the target process's identity, id-map/setgroups state, caps and
+/// parentage, so a `setgroups`/map failure can be attributed without assuming
+/// PID reuse or a pre-existing `gid_map`. Best-effort; never fails.
+fn proc_state(pid: i32) -> String {
+    let base = format!("/proc/{pid}");
+    if !std::path::Path::new(&base).exists() {
+        return format!("/proc/{pid} absent");
+    }
+    let status = std::fs::read_to_string(format!("{base}/status")).unwrap_or_default();
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()))
+            .unwrap_or_default()
+    };
+    let stat = std::fs::read_to_string(format!("{base}/stat")).unwrap_or_default();
+    // starttime is field 22; fields after the (possibly space-bearing) comm
+    // field resume at index 0 in the remainder after the last ')'.
+    let starttime = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| {
+            rest.split_whitespace()
+                .nth(19)
+                .unwrap_or("?")
+                .to_string()
+        })
+        .unwrap_or_else(|| "?".to_string());
+    format!(
+        "name={} ppid={} nspid={} capeff={} starttime={} setgroups={:?} gid_map={:?} uid_map={:?}",
+        field("Name:"),
+        field("PPid:"),
+        field("NSpid:"),
+        field("CapEff:"),
+        starttime,
+        read_trim(&format!("{base}/setgroups")),
+        read_trim(&format!("{base}/gid_map")),
+        read_trim(&format!("{base}/uid_map")),
+    )
+}
+
 fn deny_setgroups(pid: i32) -> Result<()> {
-    if std::env::var_os("CRAGE_DEBUG_USERNS").is_some() {
-        let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
-        let before =
-            std::fs::read_to_string(format!("/proc/{pid}/setgroups")).unwrap_or_default();
+    if userns_debug_on() {
         userns_debug(format_args!(
-            "deny_setgroups pid={pid} /proc-exists={alive} setgroups-before={:?}",
-            before.trim()
+            "deny_setgroups pid={pid} self={} before: {}",
+            std::process::id(),
+            proc_state(pid)
         ));
     }
-    std::fs::write(format!("/proc/{pid}/setgroups"), b"deny").map_err(|e| {
+    let res = std::fs::write(format!("/proc/{pid}/setgroups"), b"deny");
+    if userns_debug_on() {
+        userns_debug(format_args!(
+            "deny_setgroups pid={pid} errno={:?} after: {}",
+            res.as_ref().err().map(|e| e.raw_os_error().unwrap_or(0)),
+            proc_state(pid)
+        ));
+    }
+    res.map_err(|e| {
         CrageError::new(
             e.raw_os_error().unwrap_or(0),
             format!("write to `/proc/{pid}/setgroups`"),
@@ -169,7 +225,11 @@ pub fn write_userns_maps(pid: i32, setup: Option<&UsernsSetup>) -> Result<()> {
     };
 
     userns_debug(format_args!(
-        "write_userns_maps pid={pid} uid_map={:?} gid_map={:?}",
+        "write_userns_maps pid={pid} self={} ppid={} euid={} egid={} uid_map={:?} gid_map={:?}",
+        std::process::id(),
+        unsafe { sys::getppid() },
+        host_uid,
+        host_gid,
         uid_map.trim(),
         gid_map.trim()
     ));
