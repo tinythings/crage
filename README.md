@@ -1,43 +1,174 @@
-# CRAGE: Container Runtime And Guard Engine
+# CRAGE — Container Runtime And Guard Engine
 
-An OCI container runtime implemented in Rust from the behavioral contract in
-[`../spec/`](../spec). The project is bootstrapped per [`../bootstrap.md`](../bootstrap.md).
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
+![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 
-## Layout
+**CRAGE** is a small, self-contained **OCI container runtime** written in Rust.
+It implements the OCI Runtime Specification lifecycle — `create`, `start`, `run`,
+`state`, `kill`, `delete`, plus `exec`, `pause`/`resume` and introspection — with a
+focus on a small dependency-free binary, low startup overhead, and reliable cleanup.
 
-```
-crage/
-  AGENTS.md              permanent implementation rules
-  Cargo.toml             crate + release profile (lto, codegen-units=1, panic=abort, strip)
-  rust-toolchain.toml    stable toolchain
-  src/                   crate (bootstrap: CLI + error layer + stubs)
-  tasks/                 bounded implementation tasks + INDEX/BLOCKERS/DEPENDENCIES
-```
+> **Status: experimental.** CRAGE is under active development and is **not
+> production-ready**. It is developed and tested primarily **rootless** (user
+> namespaces); some features require a privileged host. See [Limitations](#limitations).
 
-## Authority
+## Features
 
-- `../spec/` is the authoritative behavioral contract. Never modify it silently.
-- `tasks/` decomposes `../spec/ROADMAP.md` into bounded tasks. Implement one at a time; see
-  `AGENTS.md` and the `implement-contract` skill.
-- `../crun/` is **not** an implementation template; consult only to resolve a specific ambiguity.
+**Lifecycle / CLI**
+- `create`, `start`, `run`, `state`, `kill`, `delete`, `pause`, `resume`
+- `exec` into a running container
+- `list`, `ps`, `update` (where controllers are delegated)
+- `spec` (generate a starter `config.json`), `version`
+
+**Isolation**
+- Namespaces: user, mount, PID, UTS, IPC, network, cgroup
+- `pivot_root` into the bundle rootfs; configured mounts and device nodes
+- Rootless operation via unprivileged user namespaces and uid/gid mappings
+
+**Security**
+- Linux capabilities and `no_new_privileges`
+- Seccomp (classic-BPF filter compiled from the OCI `linux.seccomp` profile)
+- Session keyring handling
+
+**cgroups (v2)**
+- Placement, freeze/thaw (used by `pause`/`resume`), and process enumeration
+- Resource mapping for `cpu`, `memory`, `pids` (requires a delegated subtree)
+- systemd transient-scope manager (library; see [Limitations](#limitations))
+
+**I/O**
+- PTY terminal support with `--console-socket`
+- OCI hooks (all phases: prestart, createRuntime, createContainer, startContainer, poststart, poststop)
+
+**Build**
+- No external crates: `std` plus hand-written `extern "C"` syscall bindings
+- Static-ish, stripped release binary (`lto=fat`, `codegen-units=1`, `panic=abort`)
+
+## Requirements
+
+- Linux (`x86_64` or `aarch64`), with namespace support
+- cgroup v2 for resource limits (cgroup v1/hybrid is detected but limited)
+- For rootless use: unprivileged user namespaces enabled
+  (`sysctl kernel.unprivileged_userns_clone=1`)
+- Rust **stable** (>= 1.74; the toolchain is pinned to `stable` via `rust-toolchain.toml`)
 
 ## Build
 
 ```sh
-cargo build            # debug
-cargo build --release  # optimized (lto=fat, panic=abort, stripped)
+cargo build --release
+# -> target/release/crage
+```
+
+## Quick start
+
+Create a minimal OCI bundle (a directory with `config.json` and a `rootfs/`):
+
+```sh
+BUNDLE=./mybundle
+mkdir -p "$BUNDLE/rootfs/bin"
+
+# A static busybox as the payload (any static binary works).
+cp /bin/busybox "$BUNDLE/rootfs/busybox"
+ln -sf /busybox "$BUNDLE/rootfs/bin/true"
+
+cat > "$BUNDLE/config.json" <<EOF
+{
+  "ociVersion": "1.0.0",
+  "process": {
+    "terminal": false,
+    "user": { "uid": 0, "gid": 0 },
+    "args": ["/busybox", "echo", "hello from crage"],
+    "env": ["PATH=/bin"],
+    "cwd": "/",
+    "noNewPrivileges": false
+  },
+  "root": { "path": "rootfs", "readonly": false },
+  "mounts": [
+    { "destination": "/proc", "type": "proc", "source": "proc" },
+    { "destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+      "options": ["nosuid","strictatime","mode=755","size=65536k"] },
+    { "destination": "/dev/pts", "type": "devpts", "source": "devpts",
+      "options": ["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620"] }
+  ],
+  "linux": {
+    "uidMappings": [ { "containerID": 0, "hostID": $(id -u), "size": 1 } ],
+    "gidMappings": [ { "containerID": 0, "hostID": $(id -g), "size": 1 } ],
+    "namespaces": [
+      { "type": "user" }, { "type": "mount" }, { "type": "pid" },
+      { "type": "uts" }, { "type": "ipc" }
+    ]
+  }
+}
+EOF
+```
+
+Run it one-shot:
+
+```sh
+crage --root ./run run -b "$BUNDLE" demo
+```
+
+Or the full lifecycle:
+
+```sh
+crage --root ./run create -b "$BUNDLE" demo   # -> created
+crage --root ./run start demo                 # -> running
+crage --root ./run state demo
+crage --root ./run delete -f demo
+```
+
+## CLI
+
+Global options (before the subcommand):
+
+| Option | Description |
+|---|---|
+| `--root <DIR>` | State directory for containers |
+| `--systemd-cgroup` | Select the systemd cgroup manager (see Limitations) |
+| `--cgroup-manager <cgroupfs\|systemd\|disabled>` | cgroup manager selection |
+| `--log <FILE>` / `--log-format <text\|json>` / `--log-level <level>` | Logging |
+| `--debug` | Debug logging |
+| `--rootless` | Accepted for compatibility (rootless is auto-detected) |
+| `-v`, `--version` | Print version |
+
+Common subcommands: `spec`, `create`, `start`, `run`, `state`, `kill`, `delete`,
+`pause`, `resume`, `list`, `ps`, `update`, `exec`, `version`.
+
+Container commands (`create`/`run`) accept: `-b, --bundle`, `-f, --config`,
+`--console-socket`, `--pid-file`, `--no-pivot`, `--no-new-keyring`, `--no-subreaper`.
+`run` also accepts `-d, --detach` and `--keep`.
+
+## Testing
+
+```sh
 cargo test
 ```
 
-## Status
+The suite covers unit tests, CLI end-to-end tests (`tests/cli.rs`), and
+process/fork engine tests (`tests/engine.rs`, run single-threaded), plus seccomp,
+terminal, hooks and cgroup scenarios against a static busybox rootfs.
 
-Bootstrap only: `crage --version` works; every other command returns an explicit
-"not implemented yet" error. The first goal is **T013 `mvp-e2e`** (a real OCI container
-through create/start/state/kill/delete + run). See `tasks/INDEX.md`.
+## Limitations
 
-## Priorities
+- **Rootless `exec` returns `EPERM`.** Joining another user namespace with `setns`
+  requires privilege; `exec` needs a privileged host or a setuid helper.
+- **systemd cgroup manager is not wired into the CLI yet.** `--systemd-cgroup` is
+  accepted, and the transient-scope manager (over D-Bus) is implemented as a
+  library, but `create`/`delete` do not select it yet.
+- **cgroup resource limits** require a delegated cgroup v2 subtree; on many
+  rootless hosts no controllers are delegated, so limits are skipped with a warning.
+- **cgroup v1 / hybrid** is detected, but a hybrid hierarchy that exposes v2
+  controllers is rejected.
+- **LSM (SELinux / AppArmor) labels** are not implemented.
+- The runtime is **Linux-only**.
 
-1. Correctness against `spec/` (behavior, not crun internals).
-2. Minimal startup latency and low allocation (see `../spec/RUST_IMPLEMENTATION.md`).
-3. Reliable, ordered resource cleanup.
-4. Measurable lifecycle performance vs crun 1.30.1 (`../planning/bench_oci.sh`).
+## Contributing
+
+See [`AGENTS.md`](AGENTS.md) for the project's implementation rules and conventions.
+Run `cargo test` before submitting changes.
+
+## License
+
+Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE).
+
+Copyright 2026 Bo Maryniuk.
