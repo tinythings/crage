@@ -128,6 +128,10 @@ extern "C" {
     pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     /// Change the size of a file.
     pub fn ftruncate(fd: i32, length: i64) -> i32;
+    /// Get a resource limit.
+    pub fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
+    /// Set a resource limit.
+    pub fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
     /// Get terminal attributes.
     pub fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     /// Set terminal attributes.
@@ -194,6 +198,10 @@ pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
 pub const PR_GET_SECCOMP: i32 = 21;
 /// `EPERM`.
 pub const EPERM: i32 = 1;
+/// `EINVAL`.
+pub const EINVAL: i32 = 22;
+/// `ENOSYS`.
+pub const ENOSYS: i32 = 38;
 
 /// `struct pollfd`.
 #[repr(C)]
@@ -233,6 +241,29 @@ pub const SYS_EXECVEAT: i64 = 322;
 /// `SYS_execveat` on aarch64.
 #[cfg(target_arch = "aarch64")]
 pub const SYS_EXECVEAT: i64 = 281;
+/// `SYS_close_range` (x86_64 and aarch64 are both 436).
+pub const SYS_CLOSE_RANGE: i64 = 436;
+/// `SYS_getdents64` on x86_64.
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETDENTS64: i64 = 217;
+/// `SYS_getdents64` on aarch64.
+#[cfg(target_arch = "aarch64")]
+pub const SYS_GETDENTS64: i64 = 61;
+/// `CLOSE_RANGE_UNSHARE` (not used; single-threaded after `fork`).
+pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+/// `CLOSE_RANGE_CLOEXEC` (not used; descriptors are closed, not marked).
+pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+/// `RLIMIT_NOFILE`.
+pub const RLIMIT_NOFILE: i32 = 7;
+/// `struct rlimit`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RLimit {
+    /// Soft limit.
+    pub rlim_cur: u64,
+    /// Hard limit.
+    pub rlim_max: u64,
+}
 
 /// `AF_UNIX`.
 pub const AF_UNIX: i32 = 1;
@@ -309,6 +340,8 @@ pub const O_RDWR: i32 = 2;
 pub const O_NOCTTY: i32 = 0o400;
 /// `O_CLOEXEC`.
 pub const O_CLOEXEC: i32 = 0o2000000;
+/// `O_DIRECTORY`.
+pub const O_DIRECTORY: i32 = 0o200000;
 
 /// `SOCK_STREAM`.
 pub const SOCK_STREAM: i32 = 1;
