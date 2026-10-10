@@ -11,9 +11,12 @@ use crate::error::{CrageError, Result};
 use crate::spec::{detect_cgroup_mode, CgroupMode};
 use crate::sys;
 use std::ffi::CString;
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+/// `O_PATH`.
+const O_PATH: i32 = 0o10000000;
 /// `EBUSY` (cgroup `rmdir` while still populated).
 const EBUSY: i32 = 16;
 /// `ENOTEMPTY`.
@@ -102,6 +105,22 @@ impl Cgroup {
         // SAFETY: `geteuid` is always safe.
         let rootless = unsafe { sys::geteuid() } != 0;
         rootless && cgroups_path.is_none()
+    }
+
+    /// Open the cgroup directory as an `O_PATH` dirfd for `clone3(CLONE_INTO_CGROUP)`
+    /// so the init is born in the cgroup (`process-creation.md` §7.2).
+    pub fn open_dirfd(&self) -> Result<RawFd> {
+        let c = CString::new(self.path.as_os_str().as_bytes())
+            .map_err(|_| CrageError::new(0, "cgroup path contains NUL"))?;
+        // SAFETY: `c` is a valid NUL-terminated path.
+        let fd = unsafe { sys::open(c.as_ptr(), O_PATH | sys::O_DIRECTORY | sys::O_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(CrageError::new(
+                sys::errno(),
+                format!("open cgroup dirfd `{}`", self.path.display()),
+            ));
+        }
+        Ok(fd)
     }
 
     /// Move `pid` into this cgroup (`cgroup.procs`).
