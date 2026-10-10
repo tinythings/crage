@@ -1,0 +1,1044 @@
+//! Container lifecycle engine: `create`, `start`, `run`, `kill`, `delete`.
+//!
+//! Spec: `../spec/subsystems/lifecycle.md`, `../spec/ARCHITECTURE.md` §3,
+//! `../spec/STATE_MACHINE.md`. This is the first working OCI lifecycle: the
+//! init completes setup, blocks on `exec.fifo` (`created`), `start` unblocks it
+//! (`running`), and the payload is `execve`d.
+//!
+//! Simplifications vs. crun 1.30.1 (recorded as gaps, not verified behavior):
+//! the first sync socket's four barriers are replaced by the second socket's
+//! setup handshake; `create`/`run` do not fork the CLI; cgroups, hooks, terminal
+//! and supervision are absent (T012/T014/T016/T020).
+
+#![allow(dead_code)]
+
+use crate::config::Config;
+use crate::error::{CrageError, Result};
+use crate::liveness;
+use crate::log;
+use crate::namespaces;
+use crate::process::{spawn_init_with, CloneStrategy, ContainerSetup};
+use crate::status::{self, Status};
+use crate::{cgroups, credentials, mounts, rootfs, sys, userns};
+use std::ffi::{CString, OsStr};
+use std::os::fd::AsRawFd;
+use std::os::raw::c_char;
+use std::path::{Path, PathBuf};
+
+/// Pre-computed init payload (built in the parent, `execve`d after pivot).
+pub struct InitSpec {
+    exec: CString,
+    cwd: CString,
+    exec_fifo: CString,
+    /// Absolute bundle path (hook working directory).
+    pub bundle: CString,
+    /// Hooks that run in-container after mounts, before the final pivot (T020).
+    pub create_container_hooks: Vec<crate::hooks::Hook>,
+    /// Hooks that run in-container after the fifo release, before exec (T020).
+    pub start_container_hooks: Vec<crate::hooks::Hook>,
+    // CString buffers kept alive so the pointer arrays stay valid.
+    _args: Vec<CString>,
+    argv: Vec<*const c_char>,
+    _envs: Vec<CString>,
+    envp: Vec<*const c_char>,
+}
+
+impl InitSpec {
+    /// Build from the OCI `process` block and the state-dir `exec.fifo` path.
+    pub fn new(
+        args: &[String],
+        env: &[String],
+        cwd: &str,
+        exec_fifo: &Path,
+        bundle: &Path,
+        create_container_hooks: Vec<crate::hooks::Hook>,
+        start_container_hooks: Vec<crate::hooks::Hook>,
+    ) -> Result<InitSpec> {
+        if args.is_empty() {
+            return Err(CrageError::new(0, "executable path not specified"));
+        }
+        let exec = CString::new(args[0].as_bytes())
+            .map_err(|_| CrageError::new(0, "argv[0] contains NUL"))?;
+        let cwd = CString::new(cwd.as_bytes())
+            .map_err(|_| CrageError::new(0, "cwd contains NUL"))?;
+        let exec_fifo = CString::new(exec_fifo.as_os_str().as_encoded_bytes())
+            .map_err(|_| CrageError::new(0, "exec.fifo path contains NUL"))?;
+        let bundle = CString::new(bundle.as_os_str().as_encoded_bytes())
+            .map_err(|_| CrageError::new(0, "bundle path contains NUL"))?;
+
+        let args_c: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(a.as_bytes()).unwrap_or_default())
+            .collect();
+        let mut argv: Vec<*const c_char> = args_c.iter().map(|c| c.as_ptr()).collect();
+        argv.push(std::ptr::null());
+
+        let envs_c: Vec<CString> = env
+            .iter()
+            .map(|e| CString::new(e.as_bytes()).unwrap_or_default())
+            .collect();
+        let mut envp: Vec<*const c_char> = envs_c.iter().map(|c| c.as_ptr()).collect();
+        envp.push(std::ptr::null());
+
+        Ok(InitSpec {
+            exec,
+            cwd,
+            exec_fifo,
+            bundle,
+            create_container_hooks,
+            start_container_hooks,
+            _args: args_c,
+            argv,
+            _envs: envs_c,
+            envp,
+        })
+    }
+
+    pub fn exec_fifo(&self) -> &CString {
+        &self.exec_fifo
+    }
+
+    /// The child blocks on `fifo_fd` until `start`, runs `startContainer` hooks,
+    /// then `execve`s the payload. Never returns. `dev_null_fd` is a pre-opened
+    /// host `/dev/null` used to detach std streams.
+    pub fn run(&self, fifo_fd: i32, dev_null_fd: i32, state: &[u8]) -> ! {
+        // Detach std streams before blocking so the runtime CLI's pipes are
+        // released while the container is `created` (no container devices yet).
+        // SAFETY: raw dup2/close.
+        unsafe {
+            if dev_null_fd >= 0 {
+                sys::dup2(dev_null_fd, 0);
+                sys::dup2(dev_null_fd, 1);
+                sys::dup2(dev_null_fd, 2);
+                if dev_null_fd > 2 {
+                    sys::close(dev_null_fd);
+                }
+            }
+        }
+
+        // Wait for `start` to write the fifo (poll avoids a busy loop).
+        let mut pfd = sys::PollFd {
+            fd: fifo_fd,
+            events: sys::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `pfd` is a valid single-element pollfd array.
+            let r = unsafe { sys::poll(&mut pfd, 1, -1) };
+            if r > 0 {
+                break;
+            }
+            if r < 0 && sys::errno() == sys::EINTR {
+                continue;
+            }
+            // SAFETY: child exits with the conventional "not found" code.
+            unsafe { sys::_exit(127) }
+        }
+        let mut byte = [0u8; 1];
+        // SAFETY: raw read.
+        unsafe {
+            sys::read(fifo_fd, byte.as_mut_ptr() as *mut core::ffi::c_void, 1);
+            sys::close(fifo_fd);
+        }
+
+        // `startContainer` hooks run in-container after the fifo release, before
+        // exec (`hooks.md` §7.1).
+        if !self.start_container_hooks.is_empty() {
+            if crate::hooks::run_child_all(&self.start_container_hooks, state, &self.bundle).is_err()
+            {
+                // SAFETY: in-container hook failure aborts the init.
+                unsafe { sys::_exit(1) }
+            }
+        }
+
+        // SAFETY: `cwd`/`exec`/pointer arrays are valid COW memory; std streams
+        // were redirected above.
+        unsafe {
+            sys::chdir(self.cwd.as_ptr());
+            sys::execve(self.exec.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr());
+            sys::_exit(127)
+        }
+    }
+}
+
+/// Per-invocation lifecycle context.
+pub struct Context {
+    pub id: String,
+    pub bundle: PathBuf,
+    pub config_path: PathBuf,
+    pub root: Option<std::ffi::OsString>,
+    pub no_pivot: bool,
+    pub pid_file: Option<PathBuf>,
+    pub keep: bool,
+    pub detach: bool,
+    /// `--console-socket` for `process.terminal` containers (T016).
+    pub console_socket: Option<PathBuf>,
+}
+
+impl Context {
+    fn run_dir(&self) -> PathBuf {
+        status::resolve_run_dir(self.root.as_deref())
+    }
+}
+
+fn now_string() -> String {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs().to_string(),
+        Err(_) => "0".to_owned(),
+    }
+}
+
+fn resolve_rootfs(bundle: &Path, config: &Config) -> Result<PathBuf> {
+    let root = config
+        .root
+        .as_ref()
+        .ok_or_else(|| CrageError::new(0, "invalid config file, no `root` block specified"))?;
+    let path = Path::new(&root.path);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        bundle.join(path)
+    })
+}
+
+/// Build the child [`ContainerSetup`] from the config.
+pub fn build_setup(
+    config: &Config,
+    bundle: &Path,
+    rootfs_path: &Path,
+    no_pivot: bool,
+    exec_fifo: &Path,
+) -> Result<ContainerSetup> {
+    let process = config
+        .process
+        .as_ref()
+        .ok_or_else(|| CrageError::new(0, "block `process` not found"))?;
+
+    let propagation = config
+        .linux
+        .as_ref()
+        .and_then(|l| l.rootfs_propagation.as_deref());
+    let rootfs_setup = rootfs::RootfsSetup::new(rootfs_path, config.root.as_ref().map(|r| r.readonly).unwrap_or(false), propagation, no_pivot)?;
+
+    let (masked, readonly) = match &config.linux {
+        Some(l) => (l.masked_paths.clone(), l.readonly_paths.clone()),
+        None => (Vec::new(), Vec::new()),
+    };
+    let mount_table = mounts::MountTable::new(
+        config.mounts.as_deref().unwrap_or(&[]),
+        &masked,
+        &readonly,
+    )?;
+
+    let caps = credentials::parse_capabilities(&process.capabilities)?;
+    let credentials = credentials::CredentialSetup {
+        caps,
+        uid: process.user.uid,
+        gid: process.user.gid,
+        no_new_privs: process.no_new_privileges,
+        keyring: None,
+        no_new_keyring: false,
+    };
+
+    let linux = config.linux.clone().unwrap_or_default();
+    let userns = userns::UsernsSetup {
+        uid_mappings: linux.uid_mappings.clone(),
+        gid_mappings: linux.gid_mappings.clone(),
+        container_uid: process.user.uid,
+        container_gid: process.user.gid,
+        additional_gids: process.user.additional_gids.clone(),
+        keep_original_groups: config.annotation("run.oci.keep_original_groups").map(str::to_owned),
+        skip_idmap_helpers: false,
+    };
+
+    let create_container_hooks = crate::hooks::build_all(&config.hooks.create_container)?;
+    let start_container_hooks = crate::hooks::build_all(&config.hooks.start_container)?;    let init = InitSpec::new(
+        &process.args,
+        &process.env,
+        &process.cwd,
+        exec_fifo,
+        bundle,
+        create_container_hooks,
+        start_container_hooks,
+    )?;
+
+    let strict_unknown = config
+        .annotation("run.oci.seccomp_fail_unknown_syscall")
+        .is_some();
+    let (seccomp, seccomp_flags) = match config.linux.as_ref().and_then(|l| l.seccomp.as_ref()) {
+        Some(sec) => (
+            Some(crate::seccomp::compile(sec, strict_unknown)?),
+            crate::seccomp::flags_from_spec(&sec.flags)?,
+        ),
+        None => (None, 0),
+    };
+
+    Ok(ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        credentials: Some(credentials),
+        userns: Some(userns),
+        mounts: Some(mount_table),
+        init: Some(init),
+        sync_fd: None,
+        seccomp,
+        seccomp_flags,
+        terminal: None,
+    })
+}
+
+fn dummy_entry() -> i32 {
+    0
+}
+
+/// Removes a partially-created state directory unless disarmed.
+struct StateDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StateDirGuard {
+    fn new(path: PathBuf) -> StateDirGuard {
+        StateDirGuard { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StateDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Destroys the container cgroup unless disarmed.
+struct CgroupGuard {
+    cgroup: Option<cgroups::Cgroup>,
+    armed: bool,
+}
+
+impl Drop for CgroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(cgroup) = &self.cgroup {
+                let _ = cgroup.destroy();
+            }
+        }
+    }
+}
+
+/// Create + enter the container cgroup, honoring the rootless ignore policy.
+///
+/// On a non-ignorable failure the init is killed (the state-dir guard removes
+/// the directory); returns the cgroup to hold until delete.
+fn setup_cgroup(config: &Config, id: &str, pid: i32) -> Result<Option<cgroups::Cgroup>> {
+    let cgroups_path = config
+        .linux
+        .as_ref()
+        .and_then(|l| l.cgroups_path.as_deref());
+    let result = cgroups::mode()
+        .and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode))
+        .and_then(|cgroup| {
+            cgroup.enter(pid)?;
+            Ok(cgroup)
+        });
+    match result {
+        Ok(cgroup) => Ok(Some(cgroup)),
+        Err(e) => {
+            if cgroups::Cgroup::can_ignore_errors(cgroups_path) {
+                log::warning(format_args!("cgroup setup skipped: {e}"));
+                Ok(None)
+            } else {
+                // SAFETY: best-effort kill + reap of the freshly-created init.
+                unsafe {
+                    sys::kill(pid, sys::SIGKILL);
+                    let mut status = 0i32;
+                    sys::waitpid(pid, &mut status, 0);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Closes an owned raw fd on drop.
+struct FdGuard(i32);
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: closing an fd we own.
+            unsafe {
+                sys::close(self.0);
+            }
+        }
+    }
+}
+
+/// Kill and reap a container init (best effort).
+fn kill_init(pid: i32) {
+    // SAFETY: best-effort kill + reap of a child/descendant.
+    unsafe {
+        sys::kill(pid, sys::SIGKILL);
+        let mut status = 0i32;
+        sys::waitpid(pid, &mut status, 0);
+    }
+}
+
+/// B004 host side: rendezvous with the init between mounts and final pivot,
+/// run `prestart`/`createRuntime` hooks, then wait for setup completion.
+fn host_prestart_sync(
+    ctx: &Context,
+    config: &Config,
+    fd: i32,
+    pid: i32,
+    rootfs: &Path,
+) -> Result<()> {
+    // 1. The init reports mounts are ready (host fs still reachable).
+    crate::process::sync_expect(fd)?;
+
+    // 2. Build the OCI state JSON (status `created`).
+    let state = crate::hooks::state_json(
+        &ctx.id,
+        pid,
+        &rootfs.display().to_string(),
+        &ctx.bundle.display().to_string(),
+        "created",
+        config.annotations(),
+    );
+
+    // 3. Host hooks.
+    let out = FdGuard(crate::hooks::open_output(
+        config.annotation("run.oci.hooks.stdout"),
+    )?);
+    let err = FdGuard(crate::hooks::open_output(
+        config.annotation("run.oci.hooks.stderr"),
+    )?);
+    let cwd = CString::new(ctx.bundle.as_os_str().as_encoded_bytes())
+        .map_err(|_| CrageError::new(0, "bundle path contains NUL"))?;
+    let prestart = crate::hooks::build_all(&config.hooks.prestart)?;
+    let create_runtime = crate::hooks::build_all(&config.hooks.create_runtime)?;
+    crate::hooks::run_host_all(&prestart, state.as_bytes(), &cwd, out.0, err.0, false)?;
+    crate::hooks::run_host_all(&create_runtime, state.as_bytes(), &cwd, out.0, err.0, false)?;
+
+    // 4. Tell the init to continue, delivering the state JSON for its hooks.
+    crate::process::sync_send_state(fd, state.as_bytes())?;
+    // 5. Wait until all setup (pivot, groups, credentials) has completed.
+    crate::process::sync_expect(fd)?;
+    Ok(())
+}
+
+/// Build the state JSON for a host hook at `status`.
+fn host_hook_state(ctx: &Context, config: &Config, pid: i32, rootfs: &Path, status: &str) -> String {
+    crate::hooks::state_json(
+        &ctx.id,
+        pid,
+        &rootfs.display().to_string(),
+        &ctx.bundle.display().to_string(),
+        status,
+        config.annotations(),
+    )
+}
+
+/// `create`: set up state, spawn the init, publish the status; the init blocks
+/// on `exec.fifo` (state `created`). Returns the init host pid.
+pub fn create(ctx: &Context, config: &Config) -> Result<i32> {
+    let (pid, master) = create_inner(ctx, config)?;
+    if let Some(master) = master {
+        // The `create` command always detaches and requires a console socket,
+        // so no master should reach here; avoid leaking it if it does.
+        // SAFETY: closing an fd we own.
+        unsafe { sys::close(master) };
+    }
+    Ok(pid)
+}
+
+fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
+    config.validate_for_create(false)?;
+    status::validate_id(&ctx.id)?;
+
+    let terminal = config.process.as_ref().map(|p| p.terminal).unwrap_or(false);
+    if terminal && ctx.detach && ctx.console_socket.is_none() {
+        return Err(CrageError::new(
+            0,
+            "process.terminal requires --console-socket when detaching",
+        ));
+    }
+
+    let run_dir = ctx.run_dir();
+    status::ensure_run_dir(&run_dir)?;
+    let dir = status::container_dir(&run_dir, &ctx.id);
+    if dir.exists() {
+        return Err(CrageError::new(
+            0,
+            format!("container `{}` already exists", ctx.id),
+        ));
+    }
+    std::fs::create_dir(&dir).map_err(|e| {
+        CrageError::new(
+            e.raw_os_error().unwrap_or(0),
+            format!("cannot create state directory for `{}`", ctx.id),
+        )
+    })?;
+    // Any failure from here on removes the partial state directory.
+    let mut guard = StateDirGuard::new(dir.clone());
+
+    // Copy the config verbatim into the state dir.
+    let raw = std::fs::read(&ctx.config_path).map_err(|e| {
+        CrageError::new(
+            e.raw_os_error().unwrap_or(0),
+            format!("cannot read `{}`", ctx.config_path.display()),
+        )
+    })?;
+    std::fs::write(dir.join(status::CONFIG_FILE), raw).map_err(|e| {
+        CrageError::new(e.raw_os_error().unwrap_or(0), "cannot copy config file")
+    })?;
+
+    // Create the exec fifo before the init can open it.
+    let fifo = status::exec_fifo_path(&run_dir, &ctx.id);
+    drop(status::create_exec_fifo(&run_dir, &ctx.id)?);
+
+    let rootfs_path = resolve_rootfs(&ctx.bundle, config)?;
+    let (c1_host, c1_child) = crate::process::sync_socketpair()?;
+    let c1_host_fd = c1_host.as_raw_fd();
+    let mut setup = build_setup(config, &ctx.bundle, &rootfs_path, ctx.no_pivot, &fifo)?;
+    setup.sync_fd = Some(c1_child.as_raw_fd());
+
+    // Terminal (T016): a dedicated socketpair carries the PTY master from the
+    // init to the host (`terminal-io.md` §7.1).
+    let (term_host, term_child) = if terminal {
+        let (h, c) = crate::process::sync_socketpair()?;
+        setup.terminal = Some(crate::process::TerminalSetup {
+            pass_fd: c.as_raw_fd(),
+        });
+        (Some(h), Some(c))
+    } else {
+        (None, None)
+    };
+
+    let plan = namespaces::plan(
+        config
+            .linux
+            .as_ref()
+            .map(|l| l.namespaces.as_slice())
+            .unwrap_or(&[]),
+        unsafe { sys::geteuid() },
+    )?;
+
+    let spawned = spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, dummy_entry)?;
+    drop(c1_child);
+    drop(term_child);
+    let pid = spawned.pid;
+
+    // Place the init in its cgroup (T014).
+    let cgroup = setup_cgroup(config, &ctx.id, pid)?;
+    let mut cgroup_guard = CgroupGuard {
+        cgroup,
+        armed: true,
+    };
+    let cgroup_path = cgroup_guard
+        .cgroup
+        .as_ref()
+        .map(|c| c.path.display().to_string())
+        .unwrap_or_default();
+
+    // B004: mount-ready/setup-done rendezvous and host hooks (`prestart`,
+    // `createRuntime`) before publishing status.
+    if let Err(e) = host_prestart_sync(ctx, config, c1_host_fd, pid, &rootfs_path) {
+        kill_init(pid);
+        return Err(e);
+    }
+    drop(c1_host);
+
+    // Terminal (T016): receive the PTY master from the init, then either hand
+    // it to the console socket (detached / socket provided) or return it to a
+    // foreground `run` for pumping.
+    let mut master = None;
+    if let Some(host) = term_host.as_ref() {
+        let mut buf = [(0u32, -1i32); 1];
+        let n = match crate::process::recv_fd_set(host.as_raw_fd(), &mut buf) {
+            Ok(n) if n == 1 && buf[0].1 >= 0 => n,
+            Ok(_) => {
+                kill_init(pid);
+                return Err(CrageError::new(0, "init did not deliver a PTY master"));
+            }
+            Err(e) => {
+                kill_init(pid);
+                return Err(CrageError::new(e, "cannot receive PTY master from init"));
+            }
+        };
+        let _ = n;
+        let m = buf[0].1;
+        // Carry the host terminal's initial window size into the container.
+        crate::terminal::copy_winsize(0, m);
+        if let Some(path) = &ctx.console_socket {
+            let path = path.to_str().ok_or_else(|| {
+                CrageError::new(0, "console socket path is not valid UTF-8")
+            })?;
+            let sock = crate::terminal::connect_console_socket(path)?;
+            let result = crate::terminal::send_master(sock, m);
+            // SAFETY: close the console socket and our master copy.
+            unsafe {
+                sys::close(sock);
+                sys::close(m);
+            }
+            if let Err(e) = result {
+                kill_init(pid);
+                return Err(e);
+            }
+        } else {
+            master = Some(m);
+        }
+    }
+
+    let start_time = liveness::read_pid_stat(pid).map(|s| s.start_time).unwrap_or(0);
+    let st = Status {
+        pid,
+        process_start_time: start_time,
+        cgroup_path,
+        scope: String::new(),
+        rootfs: rootfs_path.display().to_string(),
+        systemd_cgroup: false,
+        bundle: ctx.bundle.display().to_string(),
+        created: now_string(),
+        owner: None,
+        detached: ctx.detach,
+        external_descriptors: None,
+    };
+    status::write_status(&run_dir, &ctx.id, &st)?;
+    if let Some(pid_file) = &ctx.pid_file {
+        status::write_pid_file(pid_file, pid)?;
+    }
+    cgroup_guard.armed = false;
+    guard.disarm();
+    log::debug(format_args!("created container `{}` pid {pid}", ctx.id));
+    Ok((pid, master))
+}
+
+/// `start`: unblock the init by writing `exec.fifo`, then run `poststart`.
+pub fn start(ctx: &Context) -> Result<()> {
+    let run_dir = ctx.run_dir();
+    let st = status::read_status(&run_dir, &ctx.id)?;
+    if !liveness::is_container_running(st.pid, st.process_start_time)? {
+        return Err(CrageError::new(0, "container is not running"));
+    }
+    if !status::has_exec_fifo(&run_dir, &ctx.id)? {
+        return Err(CrageError::new(0, "container is not in `created` state"));
+    }
+    status::write_exec_fifo(&run_dir, &ctx.id)?;
+
+    // `poststart` (host, status `running`).
+    if let Ok(config) = Config::load_file(&run_dir.join(&ctx.id).join(status::CONFIG_FILE)) {
+        if !config.hooks.poststart.is_empty() {
+            let state = host_hook_state(
+                ctx,
+                &config,
+                st.pid,
+                Path::new(&st.rootfs),
+                "running",
+            );
+            let out = FdGuard(crate::hooks::open_output(
+                config.annotation("run.oci.hooks.stdout"),
+            )?);
+            let err = FdGuard(crate::hooks::open_output(
+                config.annotation("run.oci.hooks.stderr"),
+            )?);
+            let cwd = CString::new(ctx.bundle.as_os_str().as_encoded_bytes())
+                .map_err(|_| CrageError::new(0, "bundle path contains NUL"))?;
+            let hooks = crate::hooks::build_all(&config.hooks.poststart)?;
+            crate::hooks::run_host_all(&hooks, state.as_bytes(), &cwd, out.0, err.0, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// `run`: create + start; foreground waits and returns the payload exit status.
+pub fn run(ctx: &Context, config: &Config) -> Result<i32> {
+    // Become a subreaper *before* creating so a `must_fork` PID-namespace
+    // grandchild is reparented to us and can be reaped here.
+    crate::signals::set_subreaper();
+
+    let (pid, master) = create_inner(ctx, config)?;
+    if let Err(e) = start(ctx) {
+        if let Some(m) = master {
+            // SAFETY: closing an fd we own.
+            unsafe { sys::close(m) };
+        }
+        let run_dir = ctx.run_dir();
+        let _ = std::fs::remove_dir_all(status::container_dir(&run_dir, &ctx.id));
+        return Err(e);
+    }
+    if ctx.detach {
+        return Ok(0);
+    }
+
+    // Foreground supervision (`signals-supervision.md`): forward host signals
+    // to the init and capture its exit status.
+    crate::signals::install(pid);
+
+    // Terminal pump mode: the runtime owns the PTY master and proxies stdio.
+    if let Some(master) = master {
+        let result = crate::terminal::supervise(master, pid);
+        // SAFETY: the pump owned the master; close it after.
+        unsafe { sys::close(master) };
+        // Reap any remaining descendants (subreaper) until there are none left.
+        loop {
+            let mut status = 0i32;
+            // SAFETY: non-blocking reap.
+            let r = unsafe { sys::waitpid(-1, &mut status, sys::WNOHANG) };
+            if r <= 0 {
+                break;
+            }
+        }
+        crate::signals::restore();
+        return result;
+    }
+
+    // The init is a direct child, or a reparented grandchild when a PID
+    // namespace forced a `must_fork`; wait for any descendant and match `pid`.
+    let mut main_status = None;
+    loop {
+        let mut status = 0i32;
+        // SAFETY: reaping our own children/descendants.
+        let r = unsafe { sys::waitpid(-1, &mut status, 0) };
+        if r > 0 {
+            if r == pid {
+                main_status = Some(status);
+                break;
+            }
+            continue;
+        }
+        if r < 0 && sys::errno() == sys::EINTR {
+            continue;
+        }
+        break;
+    }
+
+    // Reap any remaining descendants (subreaper) until there are none left.
+    loop {
+        let mut status = 0i32;
+        // SAFETY: non-blocking reap.
+        let r = unsafe { sys::waitpid(-1, &mut status, sys::WNOHANG) };
+        if r <= 0 {
+            break;
+        }
+    }
+    crate::signals::restore();
+    Ok(main_status.map(crate::signals::exit_code).unwrap_or(1))
+}
+
+/// Parse a signal argument (`str2sig` subset). Defaults to `SIGTERM`.
+pub fn parse_signal(name: &str) -> Result<i32> {
+    let upper = name.trim().to_ascii_uppercase();
+    let value = match upper.as_str() {
+        "SIGTERM" | "TERM" => 15,
+        "SIGKILL" | "KILL" => 9,
+        "SIGINT" | "INT" => 2,
+        "SIGHUP" | "HUP" => 1,
+        "SIGQUIT" | "QUIT" => 3,
+        "SIGUSR1" | "USR1" => 10,
+        "SIGUSR2" | "USR2" => 12,
+        "SIGSTOP" | "STOP" => 19,
+        "SIGCONT" | "CONT" => 18,
+        _ => {
+            return upper
+                .parse::<i32>()
+                .map_err(|_| CrageError::new(0, format!("invalid signal `{name}`")))
+        }
+    };
+    Ok(value)
+}
+
+/// `kill`: signal the container init.
+pub fn kill(ctx: &Context, signal: i32) -> Result<()> {
+    let run_dir = ctx.run_dir();
+    let st = status::read_status(&run_dir, &ctx.id)?;
+    // SAFETY: raw signal.
+    if unsafe { sys::kill(st.pid, signal) } < 0 {
+        let errno = sys::errno();
+        if errno != sys::ESRCH {
+            return Err(CrageError::new(errno, "kill"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the cgroup of a `running` container, or error (`cgroups.md` §7.9).
+fn running_cgroup(ctx: &Context) -> Result<cgroups::Cgroup> {
+    let run_dir = ctx.run_dir();
+    let st = status::read_status(&run_dir, &ctx.id)?;
+    if !liveness::is_container_running(st.pid, st.process_start_time)? {
+        return Err(CrageError::new(0, "container is not running"));
+    }
+    if status::has_exec_fifo(&run_dir, &ctx.id)? {
+        return Err(CrageError::new(0, "container is not running"));
+    }
+    if st.cgroup_path.is_empty() {
+        return Err(CrageError::new(
+            0,
+            "cannot pause/resume a container without a cgroup",
+        ));
+    }
+    Ok(cgroups::Cgroup {
+        path: PathBuf::from(&st.cgroup_path),
+    })
+}
+
+/// `pause`: freeze the container cgroup (`STATE_MACHINE.md` §2.3).
+pub fn pause(ctx: &Context) -> Result<()> {
+    running_cgroup(ctx)?.freeze(true)
+}
+
+/// `resume`: thaw the container cgroup.
+pub fn resume(ctx: &Context) -> Result<()> {
+    running_cgroup(ctx)?.freeze(false)
+}
+
+fn ns_flag(name: &str) -> i32 {
+    use crate::namespaces::*;
+    match name {
+        "user" => CLONE_NEWUSER,
+        "ipc" => CLONE_NEWIPC,
+        "uts" => CLONE_NEWUTS,
+        "net" => CLONE_NEWNET,
+        "cgroup" => CLONE_NEWCGROUP,
+        "mnt" => CLONE_NEWNS,
+        "pid" => CLONE_NEWPID,
+        _ => 0,
+    }
+}
+
+/// `exec`: run a process in an existing container's namespaces (`lifecycle.md` §7.8).
+///
+/// Runtime errors (join/exec setup) return `Err` and the CLI maps them to exit
+/// 255; the exec'd process's own exit status is returned on success.
+pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
+    let run_dir = ctx.run_dir();
+    let st = status::read_status(&run_dir, &ctx.id)?;
+    if !liveness::is_container_running(st.pid, st.process_start_time)? {
+        return Err(CrageError::new(0, "container is not running"));
+    }
+    if status::has_exec_fifo(&run_dir, &ctx.id)? {
+        return Err(CrageError::new(0, "container is not running"));
+    }
+    if !st.cgroup_path.is_empty() {
+        let cg = cgroups::Cgroup {
+            path: PathBuf::from(&st.cgroup_path),
+        };
+        if cg.is_frozen().unwrap_or(false) {
+            return Err(CrageError::new(0, "container is paused"));
+        }
+    }
+
+    // Open the container's namespace fds (user first, pid last; `process-creation.md` §7.5).
+    let order = ["user", "ipc", "uts", "net", "cgroup", "mnt", "pid"];
+    let mut ns = Vec::new();
+    for name in order {
+        let path = format!("/proc/{}/ns/{}", st.pid, name);
+        if let Ok(file) = std::fs::File::open(&path) {
+            ns.push((ns_flag(name), file));
+        }
+    }
+
+    if process.args.is_empty() {
+        return Err(CrageError::new(0, "executable path not specified"));
+    }
+    let args: Vec<CString> = process
+        .args
+        .iter()
+        .map(|a| CString::new(a.as_bytes()).unwrap_or_default())
+        .collect();
+    let mut argv: Vec<*const c_char> = args.iter().map(|c| c.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let envs: Vec<CString> = process
+        .env
+        .iter()
+        .map(|e| CString::new(e.as_bytes()).unwrap_or_default())
+        .collect();
+    let mut envp: Vec<*const c_char> = envs.iter().map(|c| c.as_ptr()).collect();
+    envp.push(std::ptr::null());
+    let cwd = CString::new(if process.cwd.is_empty() {
+        "/"
+    } else {
+        &process.cwd
+    })
+    .unwrap_or_default();
+    let exec = args[0].clone();
+
+    // SAFETY: single-threaded caller.
+    let pid = unsafe { sys::fork() };
+    if pid < 0 {
+        return Err(CrageError::new(sys::errno(), "fork"));
+    }
+    if pid == 0 {
+        // Child: join namespaces, then fork so a joined PID namespace applies.
+        for (flag, file) in &ns {
+            if *flag != 0 {
+                // SAFETY: setns with a valid ns fd. Joining must succeed; on
+                // failure the exec'd process would otherwise run in the host
+                // namespaces, so abort with the exec runtime code.
+                if unsafe { sys::setns(file.as_raw_fd(), *flag) } < 0 {
+                    unsafe { sys::_exit(255) }
+                }
+            }
+        }
+        // SAFETY: single-threaded.
+        let inner = unsafe { sys::fork() };
+        if inner < 0 {
+            unsafe { sys::_exit(255) }
+        }
+        if inner != 0 {
+            // Intermediate: wait for the exec'd process, propagate its code.
+            let mut s = 0i32;
+            // SAFETY: waiting on our own child.
+            unsafe {
+                sys::waitpid(inner, &mut s, 0);
+            }
+            let code = crate::signals::exit_code(s);
+            // SAFETY: exit the intermediate with the payload's code.
+            unsafe { sys::_exit(code) }
+        }
+        // Grandchild: run the command.
+        // SAFETY: valid COW strings; exec replaces the image.
+        unsafe {
+            sys::chdir(cwd.as_ptr());
+            sys::execve(exec.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            sys::_exit(127)
+        }
+    }
+
+    let mut status = 0i32;
+    loop {
+        // SAFETY: waiting on our own child (the intermediate).
+        let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+        if r == pid {
+            break;
+        }
+        if r < 0 && sys::errno() == sys::EINTR {
+            continue;
+        }
+        return Err(CrageError::new(sys::errno(), "waitpid"));
+    }
+    Ok(sys::wexitstatus(status))
+}
+
+/// `delete`: remove the state directory, killing a running init unless stopped.
+pub fn delete(ctx: &Context, force: bool) -> Result<()> {
+    let run_dir = ctx.run_dir();
+    let dir = status::container_dir(&run_dir, &ctx.id);
+
+    let status = match status::read_status(&run_dir, &ctx.id) {
+        Ok(st) => Some(st),
+        Err(e) => {
+            if !force || !dir.exists() {
+                return Err(e);
+            }
+            None
+        }
+    };
+
+    if let Some(st) = &status {
+        let running = liveness::is_container_running(st.pid, st.process_start_time)?;
+        let has_fifo = status::has_exec_fifo(&run_dir, &ctx.id)?;
+        if running {
+            // `created` (fifo present) is auto-promoted to force; `running`
+            // without the fifo is rejected unless `--force`.
+            if !has_fifo && !force {
+                return Err(CrageError::new(
+                    0,
+                    "the container is not in `created` or `stopped` state",
+                ));
+            }
+            // SAFETY: kill the init.
+            unsafe {
+                sys::kill(st.pid, sys::SIGKILL);
+            }
+            let mut s = 0i32;
+            // SAFETY: best-effort reap of our direct child.
+            unsafe {
+                sys::waitpid(st.pid, &mut s, 0);
+            }
+        }
+
+        // Destroy the container cgroup (T014): kill members then remove it.
+        if !st.cgroup_path.is_empty() {
+            let cgroup = cgroups::Cgroup {
+                path: PathBuf::from(&st.cgroup_path),
+            };
+            if let Err(e) = cgroup.destroy() {
+                log::warning(format_args!("cgroup destroy failed: {e}"));
+            }
+        }
+
+        // `poststop` (host, status `stopped`, best-effort).
+        if let Ok(config) = Config::load_file(&dir.join(status::CONFIG_FILE)) {
+            if !config.hooks.poststop.is_empty() {
+                let state = host_hook_state(ctx, &config, st.pid, Path::new(&st.rootfs), "stopped");
+                let out = FdGuard(crate::hooks::open_output(
+                    config.annotation("run.oci.hooks.stdout"),
+                )?);
+                let err = FdGuard(crate::hooks::open_output(
+                    config.annotation("run.oci.hooks.stderr"),
+                )?);
+                if let Ok(cwd) = CString::new(ctx.bundle.as_os_str().as_encoded_bytes()) {
+                    if let Ok(hooks) = crate::hooks::build_all(&config.hooks.poststop) {
+                        let _ = crate::hooks::run_host_all(
+                            &hooks,
+                            state.as_bytes(),
+                            &cwd,
+                            out.0,
+                            err.0,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            CrageError::new(
+                e.raw_os_error().unwrap_or(0),
+                format!("cannot delete state directory for `{}`", ctx.id),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Build a context from a bundle/config/id.
+pub fn context(
+    id: String,
+    bundle: PathBuf,
+    config_path: PathBuf,
+    root: Option<std::ffi::OsString>,
+    no_pivot: bool,
+    pid_file: Option<PathBuf>,
+    keep: bool,
+    detach: bool,
+) -> Context {
+    Context {
+        id,
+        bundle,
+        config_path,
+        root,
+        no_pivot,
+        pid_file,
+        keep,
+        detach,
+        console_socket: None,
+    }
+}
+
+/// Convenience for tests/CLI: `OsStr` -> `String`.
+pub fn os_to_string(value: &OsStr) -> Result<String> {
+    value
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| CrageError::new(0, "value is not valid UTF-8"))
+}
+
