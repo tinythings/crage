@@ -1,0 +1,1234 @@
+//! Single-threaded engine test runner.
+//!
+//! `clone`/`fork` must not be performed from libtest's multithreaded harness:
+//! the forked child can inherit a lock held by another thread and deadlock,
+//! and a single stuck handshake would then hang unrelated tests. This target is
+//! `harness = false`, so `main` runs every case sequentially in one thread.
+
+use crage::config::{Config, IdMapping, Mount, Namespace};
+use crage::process::{
+    spawn_init, spawn_init_inner, spawn_init_with, CloneStrategy, ContainerSetup, EntryFn, Spawned,
+};
+use crage::{cgroups, container, credentials, liveness, mounts, namespaces, rootfs, status, sys, userns};
+use std::io::Write;
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let mut path = std::env::temp_dir();
+        path.push(format!("crage-engine-test-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn entry_sleep_exit() -> i32 {
+    // SAFETY: `usleep` is a plain libc call.
+    unsafe {
+        sys::usleep(50_000);
+    }
+    42
+}
+
+fn entry_userns_euid_check() -> i32 {
+    // SAFETY: `usleep`/`geteuid` are plain libc calls.
+    unsafe {
+        sys::usleep(50_000);
+        if sys::geteuid() == 0 {
+            42
+        } else {
+            7
+        }
+    }
+}
+
+fn raw_open(path: &[u8], flags: i32, mode: u32) -> i32 {
+    // SAFETY: raw open on a NUL-terminated literal.
+    unsafe { sys::open(path.as_ptr() as *const std::os::raw::c_char, flags, mode) }
+}
+
+fn read_all(path: &[u8], buf: &mut [u8]) -> usize {
+    let fd = raw_open(path, 0, 0);
+    if fd < 0 {
+        return 0;
+    }
+    // SAFETY: raw read into a valid buffer.
+    let n = unsafe { sys::read(fd, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len()) };
+    // SAFETY: closing the probe fd.
+    unsafe {
+        sys::close(fd);
+    }
+    if n < 0 {
+        0
+    } else {
+        n as usize
+    }
+}
+
+fn parse_triple(bytes: &[u8]) -> Option<(u32, u32, u32)> {
+    let s = core::str::from_utf8(bytes).ok()?;
+    let mut it = s.split_whitespace();
+    Some((
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+    ))
+}
+
+fn spawn_and_wait(plan: &namespaces::NamespacePlan, strategy: CloneStrategy, entry: EntryFn) -> i32 {
+    let Spawned { pid, sync } = spawn_init(plan, None, strategy, entry).unwrap();
+    assert!(pid > 0, "expected a positive pid, got {pid}");
+    // SAFETY: `kill(pid, 0)` only probes existence.
+    assert_eq!(unsafe { sys::kill(pid, 0) }, 0, "reported pid is not live");
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid, "waitpid did not return the reported pid");
+    drop(sync);
+    sys::wexitstatus(status)
+}
+
+fn wait_reaped(pid: i32) -> bool {
+    for _ in 0..500 {
+        // SAFETY: probing our own child's existence.
+        if unsafe { sys::kill(pid, 0) } < 0 && sys::errno() == sys::ESRCH {
+            return true;
+        }
+        // SAFETY: plain libc sleep.
+        unsafe {
+            sys::usleep(1000);
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// process::tests (forking cases)
+// ---------------------------------------------------------------------------
+
+fn t_spawns_trivial_init_and_reports_live_pid() {
+    let plan = namespaces::plan(&[], 0).unwrap();
+    assert_eq!(spawn_and_wait(&plan, CloneStrategy::Auto, entry_sleep_exit), 42);
+}
+
+fn t_forced_clone_fallback_spawns() {
+    let plan = namespaces::plan(&[], 0).unwrap();
+    assert_eq!(
+        spawn_and_wait(&plan, CloneStrategy::ForceClone, entry_sleep_exit),
+        42
+    );
+}
+
+fn t_forced_clone3_spawns() {
+    let plan = namespaces::plan(&[], 0).unwrap();
+    assert_eq!(
+        spawn_and_wait(&plan, CloneStrategy::ForceClone3, entry_sleep_exit),
+        42
+    );
+}
+
+fn t_user_namespace_maps_privilege_boundary() {
+    let ns = [Namespace {
+        typ: "user".to_owned(),
+        path: None,
+    }];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    assert_eq!(plan.first_clone_flags, namespaces::CLONE_NEWUSER);
+    assert_eq!(
+        spawn_and_wait(&plan, CloneStrategy::Auto, entry_userns_euid_check),
+        42,
+        "init is not uid 0 in its own user namespace"
+    );
+}
+
+fn t_failed_child_is_cleaned_up() {
+    // SAFETY: `geteuid` is always safe.
+    if unsafe { sys::geteuid() } == 0 {
+        eprintln!("skipping failed_child_is_cleaned_up: running as root");
+        return;
+    }
+    let ns = [Namespace {
+        typ: "time".to_owned(),
+        path: None,
+    }];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    assert!(plan.must_fork);
+    let mut pid = -1i32;
+    let result = spawn_init_inner(
+        &plan,
+        None,
+        None,
+        CloneStrategy::Auto,
+        entry_sleep_exit,
+        Some(&mut pid),
+    );
+    assert!(result.is_err(), "expected the child to fail setup");
+    assert!(pid > 0, "expected the child pid to be reported");
+    assert!(wait_reaped(pid), "failed child {pid} was not killed/reaped");
+}
+
+fn t_rootfs_pivot_isolates_and_switches_root() {
+    let base = TempDir::new("rootfs");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    std::fs::write(rootfs_dir.join("crage-t008-marker"), b"x").unwrap();
+
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        ..ContainerSetup::default()
+    };
+    let Spawned { pid, sync } =
+        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_isolation)
+            .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(
+        sys::wexitstatus(status),
+        0,
+        "rootfs/pivot isolation check failed (3=missing marker, 4=host root leaked)"
+    );
+    drop(sync);
+}
+
+fn entry_rootfs_isolation() -> i32 {
+    let marker = raw_open(b"/crage-t008-marker\0", 0, 0);
+    if marker < 0 {
+        return 3;
+    }
+    // SAFETY: closing the probe fd.
+    unsafe {
+        sys::close(marker);
+    }
+    let host = raw_open(b"/etc\0", 0, 0);
+    if host >= 0 {
+        // SAFETY: closing the probe fd.
+        unsafe {
+            sys::close(host);
+        }
+        return 4;
+    }
+    0
+}
+
+fn entry_rootfs_readonly() -> i32 {
+    let isolation = entry_rootfs_isolation();
+    if isolation != 0 {
+        return isolation;
+    }
+    const O_WRONLY: i32 = 1;
+    const O_CREAT: i32 = 0o100;
+    let fd = raw_open(b"/crage-t008-new\0", O_WRONLY | O_CREAT, 0o644);
+    if fd >= 0 {
+        // SAFETY: closing the fd we just created.
+        unsafe {
+            sys::close(fd);
+        }
+        return 5;
+    }
+    0
+}
+
+fn t_no_pivot_still_isolates() {
+    let base = TempDir::new("nopivot");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    std::fs::write(rootfs_dir.join("crage-t008-marker"), b"x").unwrap();
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, true).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        ..ContainerSetup::default()
+    };
+    let Spawned { pid, sync } =
+        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_isolation)
+            .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "--no-pivot isolation check failed");
+    drop(sync);
+}
+
+fn t_rootfs_readonly_is_enforced() {
+    let base = TempDir::new("ro");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    std::fs::write(rootfs_dir.join("crage-t008-marker"), b"x").unwrap();
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, true, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        ..ContainerSetup::default()
+    };
+    let Spawned { pid, sync } =
+        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_readonly)
+            .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "readonly rootfs not enforced");
+    drop(sync);
+}
+
+fn entry_capabilities() -> i32 {
+    let caps = match credentials::capget_current() {
+        Ok(caps) => caps,
+        Err(_) => return 1,
+    };
+    if caps.effective & (1 << 10) == 0 {
+        return 2;
+    }
+    if caps.effective & 1 != 0 {
+        return 3;
+    }
+    if credentials::cap_bounding_read(10) != 1 {
+        return 4;
+    }
+    if credentials::cap_bounding_read(0) != 0 {
+        return 5;
+    }
+    if credentials::get_no_new_privs() != 1 {
+        return 6;
+    }
+    0
+}
+
+fn t_credentials_are_applied() {
+    let ns = [Namespace {
+        typ: "user".to_owned(),
+        path: None,
+    }];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let bit = 1u64 << 10; // CAP_NET_BIND_SERVICE
+    let setup = ContainerSetup {
+        credentials: Some(credentials::CredentialSetup {
+            caps: credentials::CapSets {
+                bounding: bit,
+                effective: bit,
+                permitted: bit,
+                inheritable: bit,
+                ambient: bit,
+            },
+            uid: 0,
+            gid: 0,
+            no_new_privs: true,
+            keyring: None,
+            no_new_keyring: true,
+        }),
+        ..ContainerSetup::default()
+    };
+    let Spawned { pid, sync } =
+        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_capabilities).unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(
+        sys::wexitstatus(status),
+        0,
+        "credential check failed (2..6)"
+    );
+    drop(sync);
+}
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static HOST_UID: AtomicU32 = AtomicU32::new(0);
+static HOST_GID: AtomicU32 = AtomicU32::new(0);
+
+fn entry_userns_single_map() -> i32 {
+    let host_uid = HOST_UID.load(Ordering::Relaxed);
+    let host_gid = HOST_GID.load(Ordering::Relaxed);
+    let mut buf = [0u8; 64];
+    let n = read_all(b"/proc/self/uid_map\0", &mut buf);
+    match parse_triple(&buf[..n]) {
+        Some((0, host, 1)) if host == host_uid => {}
+        _ => return 2,
+    }
+    let n = read_all(b"/proc/self/gid_map\0", &mut buf);
+    match parse_triple(&buf[..n]) {
+        Some((0, host, 1)) if host == host_gid => {}
+        _ => return 3,
+    }
+    if host_uid != 0 {
+        let n = read_all(b"/proc/self/setgroups\0", &mut buf);
+        if !buf[..n].starts_with(b"deny") {
+            return 4;
+        }
+    }
+    0
+}
+
+fn entry_userns_groups() -> i32 {
+    let mut groups = [0u32; 16];
+    // SAFETY: `groups` is a valid writable buffer.
+    let n = unsafe { sys::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
+    if n < 0 {
+        return 2;
+    }
+    if groups[..n as usize].contains(&1) {
+        0
+    } else {
+        3
+    }
+}
+
+fn t_userns_single_map_denies_setgroups() {
+    HOST_UID.store(unsafe { sys::geteuid() }, Ordering::SeqCst);
+    HOST_GID.store(unsafe { sys::getegid() }, Ordering::SeqCst);
+    let ns = [Namespace {
+        typ: "user".to_owned(),
+        path: None,
+    }];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let setup = ContainerSetup {
+        userns: Some(userns::UsernsSetup {
+            skip_idmap_helpers: true,
+            ..Default::default()
+        }),
+        ..ContainerSetup::default()
+    };
+    let Spawned { pid, sync } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_userns_single_map,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "userns single-map check failed");
+    drop(sync);
+}
+
+fn current_user_name() -> Option<String> {
+    let uid = unsafe { sys::geteuid() };
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() >= 3 && fields[2].parse::<u32>().ok() == Some(uid) {
+                return Some(fields[0].to_owned());
+            }
+        }
+    }
+    let out = std::process::Command::new("id").arg("-un").output().ok()?;
+    let name = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn subid_range(path: &str, name: &str) -> Option<(u32, u32)> {
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 3 && fields[0] == name {
+            return Some((fields[1].parse().ok()?, fields[2].parse().ok()?));
+        }
+    }
+    None
+}
+
+fn t_userns_helper_maps_multi_range_and_groups() {
+    // Environment/helper-dependent: skip (do not fail) when the helpers cannot
+    // map the requested ranges (kernel/user policy), matching the spec's
+    // "skip if helpers are unavailable".
+    let name = match current_user_name() {
+        Some(name) => name,
+        None => {
+            eprintln!("skip userns multi-range: no user name");
+            return;
+        }
+    };
+    let (uid_start, uid_count) = match subid_range("/etc/subuid", &name) {
+        Some(range) => range,
+        None => {
+            eprintln!("skip userns multi-range: no /etc/subuid range");
+            return;
+        }
+    };
+    let (gid_start, gid_count) = match subid_range("/etc/subgid", &name) {
+        Some(range) => range,
+        None => {
+            eprintln!("skip userns multi-range: no /etc/subgid range");
+            return;
+        }
+    };
+    if uid_count < 1 || gid_count < 1 {
+        eprintln!("skip userns multi-range: subid range too small");
+        return;
+    }
+    let host_uid = unsafe { sys::geteuid() };
+    let host_gid = unsafe { sys::getegid() };
+    let setup = ContainerSetup {
+        userns: Some(userns::UsernsSetup {
+            uid_mappings: vec![
+                IdMapping {
+                    container_id: 0,
+                    host_id: host_uid,
+                    size: 1,
+                },
+                IdMapping {
+                    container_id: 1,
+                    host_id: uid_start,
+                    size: 1,
+                },
+            ],
+            gid_mappings: vec![
+                IdMapping {
+                    container_id: 0,
+                    host_id: host_gid,
+                    size: 1,
+                },
+                IdMapping {
+                    container_id: 1,
+                    host_id: gid_start,
+                    size: 1,
+                },
+            ],
+            additional_gids: vec![1],
+            ..Default::default()
+        }),
+        ..ContainerSetup::default()
+    };
+    let ns = [Namespace {
+        typ: "user".to_owned(),
+        path: None,
+    }];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let result = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_userns_groups,
+    );
+    let spawned = match result {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            eprintln!("skip userns multi-range: helper denied the mapping ({e})");
+            return;
+        }
+    };
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(spawned.pid, &mut status, 0) };
+    assert_eq!(r, spawned.pid);
+    assert_eq!(sys::wexitstatus(status), 0, "multi-range/groups check failed");
+    drop(spawned.sync);
+}
+
+const O_WRONLY: i32 = 1;
+const O_CREAT: i32 = 0o100;
+
+fn open_rw(path: &[u8]) -> i32 {
+    raw_open(path, O_WRONLY | O_CREAT, 0o644)
+}
+
+fn entry_mounts() -> i32 {
+    let fd = open_rw(b"/mnt/crage-mnt\0");
+    if fd < 0 {
+        return 2;
+    }
+    // SAFETY: closing the probe fd.
+    unsafe {
+        sys::close(fd);
+    }
+    let mut buf = [0u8; 64];
+    let n = read_all(b"/bind\0", &mut buf);
+    if &buf[..n] != b"hello" {
+        return 3;
+    }
+    let masked = raw_open(b"/masked/secret\0", 0, 0);
+    if masked >= 0 {
+        // SAFETY: closing the probe fd.
+        unsafe {
+            sys::close(masked);
+        }
+        return 4;
+    }
+    let ro = open_rw(b"/ro/crage-ro\0");
+    if ro >= 0 {
+        // SAFETY: closing the probe fd.
+        unsafe {
+            sys::close(ro);
+        }
+        return 5;
+    }
+    0
+}
+
+fn t_mounts_tmpfs_bind_masked_and_readonly() {
+    let base = TempDir::new("mounts");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(rootfs_dir.join("masked")).unwrap();
+    std::fs::create_dir_all(rootfs_dir.join("ro")).unwrap();
+    std::fs::create_dir_all(rootfs_dir.join("mnt")).unwrap();
+    std::fs::write(rootfs_dir.join("masked/secret"), b"s").unwrap();
+    let hello = base.path().join("hello.txt");
+    std::fs::write(&hello, b"hello").unwrap();
+
+    let mount_list = [
+        Mount {
+            destination: "/mnt".to_owned(),
+            typ: Some("tmpfs".to_owned()),
+            source: Some("tmpfs".to_owned()),
+            options: vec!["nosuid".to_owned(), "nodev".to_owned(), "mode=755".to_owned()],
+        },
+        Mount {
+            destination: "/bind".to_owned(),
+            typ: None,
+            source: Some(hello.to_str().unwrap().to_owned()),
+            options: vec!["bind".to_owned(), "ro".to_owned()],
+        },
+    ];
+    let table =
+        mounts::MountTable::new(&mount_list, &["/masked".to_owned()], &["/ro".to_owned()]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync } =
+        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_mounts).unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "mounts check failed");
+    drop(sync);
+}
+
+fn t_mount_failure_is_cleaned_up() {
+    let base = TempDir::new("mountfail");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    let mount_list = [Mount {
+        destination: "/bind".to_owned(),
+        typ: None,
+        source: Some("/nonexistent/crage/source".to_owned()),
+        options: vec!["bind".to_owned()],
+    }];
+    let table = mounts::MountTable::new(&mount_list, &[], &[]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let mut pid = -1i32;
+    let result = spawn_init_inner(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_sleep_exit,
+        Some(&mut pid),
+    );
+    assert!(result.is_err(), "expected the mount to fail");
+    assert!(pid > 0);
+    assert!(wait_reaped(pid), "failed child {pid} was not cleaned up");
+}
+
+// ---------------------------------------------------------------------------
+// container::tests (forking cases)
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    _td: TempDir,
+    bundle: std::path::PathBuf,
+    config_path: std::path::PathBuf,
+    run_root: std::path::PathBuf,
+    id: String,
+}
+
+fn fixture(name: &str, args: &[&str]) -> Option<Fixture> {
+    if !std::path::Path::new("/bin/busybox").exists() {
+        eprintln!("skip: /bin/busybox not available");
+        return None;
+    }
+    let td = TempDir::new(&format!("t011-{name}"));
+    let base = td.path().to_path_buf();
+    let rootfs_dir = base.join("rootfs");
+    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    std::fs::copy("/bin/busybox", rootfs_dir.join("busybox")).unwrap();
+
+    let args_json = args
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let config = format!(
+        r#"{{"ociVersion":"1.0.0","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":[{args_json}],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}},"root":{{"path":"rootfs","readonly":false}},"mounts":[],"linux":{{"namespaces":[{{"type":"user"}},{{"type":"mount"}}]}}}}"#
+    );
+    let config_path = base.join("config.json");
+    std::fs::write(&config_path, config).unwrap();
+    let run_root = base.join("run");
+    Some(Fixture {
+        _td: td,
+        bundle: base,
+        config_path,
+        run_root,
+        id: format!("e2e-{name}"),
+    })
+}
+
+fn ctx(f: &Fixture, detach: bool) -> container::Context {
+    container::context(
+        f.id.clone(),
+        f.bundle.clone(),
+        f.config_path.clone(),
+        Some(f.run_root.clone().into_os_string()),
+        false,
+        None,
+        false,
+        detach,
+    )
+}
+
+fn t_lifecycle_create_state_start_wait_delete() {
+    let Some(f) = fixture("lifecycle", &["/busybox", "sh", "-c", "exit 42"]) else {
+        return;
+    };
+    let config = Config::load_file(&f.config_path).unwrap();
+    let c = ctx(&f, true);
+    let pid = container::create(&c, &config).unwrap();
+    assert!(pid > 0);
+
+    let dir = status::container_dir(&f.run_root, &c.id);
+    assert!(dir.join(status::EXEC_FIFO).exists(), "exec.fifo missing");
+    let info = liveness::state_string(
+        &f.run_root,
+        &c.id,
+        &status::read_status(&f.run_root, &c.id).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info.state, "created");
+
+    container::start(&c).unwrap();
+    let mut st = 0i32;
+    // SAFETY: waiting on our own child.
+    let r = unsafe { sys::waitpid(pid, &mut st, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(st), 42, "payload exit status not propagated");
+
+    container::delete(&c, true).unwrap();
+    assert!(!dir.exists(), "state dir not removed by delete");
+}
+
+fn t_run_returns_payload_exit_code() {
+    let Some(f) = fixture("run", &["/busybox", "sh", "-c", "exit 7"]) else {
+        return;
+    };
+    let config = Config::load_file(&f.config_path).unwrap();
+    let c = ctx(&f, false);
+    assert_eq!(container::run(&c, &config).unwrap(), 7);
+    let _ = container::delete(&c, true);
+}
+
+fn t_duplicate_create_fails_and_leaves_no_state() {
+    let Some(f) = fixture("dup", &["/busybox", "true"]) else {
+        return;
+    };
+    let config = Config::load_file(&f.config_path).unwrap();
+    let c = ctx(&f, true);
+    let _pid = container::create(&c, &config).unwrap();
+    let err = container::create(&c, &config).unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    let _ = container::delete(&c, true);
+    assert!(!status::container_dir(&f.run_root, &c.id).exists());
+}
+
+fn t_cgroup_placement_freeze_destroy() {
+    let Some(f) = fixture("cgroup", &["/busybox", "true"]) else {
+        return;
+    };
+    let config = Config::load_file(&f.config_path).unwrap();
+    let c = ctx(&f, true);
+    let pid = container::create(&c, &config).unwrap();
+
+    let st = status::read_status(&f.run_root, &c.id).unwrap();
+    if st.cgroup_path.is_empty() {
+        eprintln!("skip cgroup test: cgroup setup was ignored (unavailable)");
+        let _ = container::delete(&c, true);
+        return;
+    }
+    let cg = cgroups::Cgroup {
+        path: std::path::PathBuf::from(&st.cgroup_path),
+    };
+    assert!(cg.path.is_dir(), "cgroup dir missing: {}", cg.path.display());
+    assert!(
+        cg.processes().unwrap().contains(&pid),
+        "init pid not in cgroup.procs"
+    );
+
+    // Freeze / thaw observable via cgroup.freeze.
+    cg.freeze(true).unwrap();
+    assert!(cg.is_frozen().unwrap(), "cgroup did not freeze");
+    cg.freeze(false).unwrap();
+    assert!(!cg.is_frozen().unwrap(), "cgroup did not thaw");
+
+    // Delete destroys the cgroup.
+    container::delete(&c, true).unwrap();
+    let mut gone = false;
+    for _ in 0..200 {
+        if !cg.path.exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(gone, "cgroup not removed by delete: {}", cg.path.display());
+}
+
+fn setup_hook_bundle(name: &str, hooks_json: &str) -> Option<(TempDir, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    if !std::path::Path::new("/bin/busybox").exists() {
+        eprintln!("skip: /bin/busybox not available");
+        return None;
+    }
+    let td = TempDir::new(name);
+    let base = td.path().to_path_buf();
+    let rootfs = base.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    std::fs::copy("/bin/busybox", rootfs.join("busybox")).unwrap();
+    let config = format!(
+        r#"{{"ociVersion":"1.0.0","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":["/busybox","true"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}},"root":{{"path":"rootfs","readonly":false}},"mounts":[],"hooks":{hooks_json},"linux":{{"namespaces":[{{"type":"user"}},{{"type":"mount"}}]}}}}"#
+    );
+    let config_path = base.join("config.json");
+    std::fs::write(&config_path, config).unwrap();
+    let run_root = base.join("run");
+    Some((td, base, config_path, run_root))
+}
+
+fn t_hooks_fire_in_all_phases() {
+    if !std::path::Path::new("/bin/busybox").exists() {
+        eprintln!("skip: /bin/busybox not available");
+        return;
+    }
+    let td = TempDir::new("t020-phases");
+    let base = td.path().to_path_buf();
+    let rootfs = base.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    std::fs::copy("/bin/busybox", rootfs.join("busybox")).unwrap();
+
+    let host_log = base.join("host-hooks");
+    let host = host_log.display().to_string();
+    let hooks = format!(
+        r#"{{"prestart":[{{"path":"/bin/sh","args":["/bin/sh","-c","echo prestart >> {host}"]}}],"createRuntime":[{{"path":"/bin/sh","args":["/bin/sh","-c","echo createRuntime >> {host}"]}}],"createContainer":[{{"path":"/bin/sh","args":["/bin/sh","-c","echo createContainer >> {host}"]}}],"startContainer":[{{"path":"/busybox","args":["/busybox","sh","-c","echo startContainer >> /container-hooks"]}}],"poststart":[{{"path":"/bin/sh","args":["/bin/sh","-c","echo poststart >> {host}"]}}],"poststop":[{{"path":"/bin/sh","args":["/bin/sh","-c","echo poststop >> {host}"]}}]}}"#
+    );
+    let config = format!(
+        r#"{{"ociVersion":"1.0.0","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":["/busybox","true"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}},"root":{{"path":"rootfs","readonly":false}},"mounts":[],"hooks":{hooks},"linux":{{"namespaces":[{{"type":"user"}},{{"type":"mount"}}]}}}}"#
+    );
+    let config_path = base.join("config.json");
+    std::fs::write(&config_path, config).unwrap();
+    let run_root = base.join("run");
+
+    let c = container::context(
+        "hooks-phases".to_owned(),
+        base.clone(),
+        config_path.clone(),
+        Some(run_root.clone().into_os_string()),
+        false,
+        None,
+        false,
+        true,
+    );
+    let cfg = Config::load_file(&config_path).unwrap();
+    let pid = container::create(&c, &cfg).unwrap();
+    container::start(&c).unwrap();
+    let mut st = 0i32;
+    // SAFETY: reaping our own child.
+    unsafe {
+        sys::waitpid(pid, &mut st, 0);
+    }
+    container::delete(&c, true).unwrap();
+
+    let log = std::fs::read_to_string(&host_log).unwrap_or_default();
+    for phase in [
+        "prestart",
+        "createRuntime",
+        "createContainer",
+        "poststart",
+        "poststop",
+    ] {
+        assert!(log.contains(phase), "host hooks missing {phase}: {log}");
+    }
+    let sc = std::fs::read_to_string(rootfs.join("container-hooks")).unwrap_or_default();
+    assert!(sc.contains("startContainer"), "startContainer did not run: {sc}");
+}
+
+fn t_hook_timeout_is_enforced() {
+    let host = std::env::temp_dir().join(format!("crage-hook-timeout-{}", std::process::id()));
+    let host = host.display().to_string();
+    let hooks = format!(
+        r#"{{"prestart":[{{"path":"/bin/sh","args":["/bin/sh","-c","sleep 30"],"timeout":1}}]}}"#
+    );
+    let Some((_td, _base, config_path, run_root)) =
+        setup_hook_bundle("t020-timeout", &hooks)
+    else {
+        return;
+    };
+    let _ = host;
+    let base = config_path.parent().unwrap().to_path_buf();
+    let c = container::context(
+        "hooks-timeout".to_owned(),
+        base.clone(),
+        config_path.clone(),
+        Some(run_root.clone().into_os_string()),
+        false,
+        None,
+        false,
+        true,
+    );
+    let cfg = Config::load_file(&config_path).unwrap();
+    let start = std::time::Instant::now();
+    let err = container::create(&c, &cfg).unwrap_err();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "hook timeout not enforced"
+    );
+    assert!(!err.to_string().is_empty());
+    assert!(
+        !status::container_dir(&run_root, "hooks-timeout").exists(),
+        "failed create left a state dir"
+    );
+}
+
+fn t_hook_stdin_and_output_redirection() {
+    if !std::path::Path::new("/bin/sh").exists() {
+        eprintln!("skip: /bin/sh not available");
+        return;
+    }
+    let td = TempDir::new("t020-stdin");
+    let base = td.path().to_path_buf();
+    let rootfs = base.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    if !std::path::Path::new("/bin/busybox").exists() {
+        eprintln!("skip: /bin/busybox not available");
+        return;
+    }
+    std::fs::copy("/bin/busybox", rootfs.join("busybox")).unwrap();
+
+    let stdin_capture = base.join("stdin.json");
+    let stdout_capture = base.join("hook-stdout");
+    let config = format!(
+        r#"{{"ociVersion":"1.0.0","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":["/busybox","true"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}},"root":{{"path":"rootfs","readonly":false}},"mounts":[],"hooks":{{"prestart":[{{"path":"/bin/sh","args":["/bin/sh","-c","cat > {stdin}; echo redirected"]}}]}},"annotations":{{"run.oci.hooks.stdout":"{stdout}"}},"linux":{{"namespaces":[{{"type":"user"}},{{"type":"mount"}}]}}}}"#,
+        stdin = stdin_capture.display(),
+        stdout = stdout_capture.display(),
+    );
+    let config_path = base.join("config.json");
+    std::fs::write(&config_path, config).unwrap();
+    let run_root = base.join("run");
+    let c = container::context(
+        "hooks-stdin".to_owned(),
+        base.clone(),
+        config_path.clone(),
+        Some(run_root.clone().into_os_string()),
+        false,
+        None,
+        false,
+        true,
+    );
+    let cfg = Config::load_file(&config_path).unwrap();
+    let _pid = container::create(&c, &cfg).unwrap();
+    let _ = container::delete(&c, true);
+
+    // Hook stdin must be valid OCI state JSON.
+    let stdin_json = std::fs::read_to_string(&stdin_capture).unwrap_or_default();
+    let value = crage::json::parse(&stdin_json).expect("hook stdin is not valid JSON");
+    assert_eq!(value.get("ociVersion").unwrap().as_str(), Some("1.0.0"));
+    assert_eq!(value.get("id").unwrap().as_str(), Some("hooks-stdin"));
+    assert_eq!(value.get("status").unwrap().as_str(), Some("created"));
+    assert!(value.get("pid").is_some());
+
+    // run.oci.hooks.stdout redirection.
+    let stdout = std::fs::read_to_string(&stdout_capture).unwrap_or_default();
+    assert!(stdout.contains("redirected"), "hook stdout not redirected: {stdout}");
+}
+
+fn t_seccomp_blocks_syscall() {
+    use crage::config::{Seccomp, SeccompSyscall};
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        syscalls: vec![SeccompSyscall {
+            names: vec!["getpid".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(sys::EPERM as u32),
+            args: Vec::new(),
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+
+    // SAFETY: fork a child that installs the filter and probes getpid.
+    let pid = unsafe { sys::fork() };
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, crage::seccomp::flags_from_spec(&[]).unwrap()).is_err() {
+            // SAFETY: child exits.
+            unsafe { sys::_exit(101) }
+        }
+        // Probe with the raw syscall: glibc's `getpid()` wrapper returns -1
+        // without setting errno, so it cannot observe `SECCOMP_RET_ERRNO`.
+        // SAFETY: raw getpid (39 on x86_64) must be blocked with EPERM.
+        let r = unsafe { sys::syscall(39) } as i32;
+        let e = sys::errno();
+        // SAFETY: child exits.
+        unsafe { sys::_exit(if r == -1 && e == sys::EPERM { 0 } else { 1 }) }
+    }
+    let mut st = 0i32;
+    // SAFETY: waiting on our own child.
+    unsafe {
+        sys::waitpid(pid, &mut st, 0);
+    }
+    assert_eq!(
+        sys::wexitstatus(st),
+        0,
+        "seccomp filter did not block getpid with EPERM"
+    );
+}
+
+fn t_seccomp_allow_overrides_default_deny() {
+    use crage::config::{Seccomp, SeccompSyscall};
+    // Default deny, but explicitly allow getpid: SEC-2.
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ERRNO".to_owned(),
+        default_errno: Some(sys::EPERM as u32),
+        syscalls: vec![SeccompSyscall {
+            names: vec!["getpid".to_owned()],
+            action: "SCMP_ACT_ALLOW".to_owned(),
+            args: Vec::new(),
+            ..SeccompSyscall::default()
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, crage::seccomp::flags_from_spec(&[]).unwrap()).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        // SAFETY: raw getpid must be allowed through the filter.
+        let r = unsafe { sys::syscall(39) } as i32;
+        unsafe { sys::_exit(if r > 0 { 0 } else { 1 }) }
+    }
+    let mut st = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut st, 0);
+    }
+    assert_eq!(
+        sys::wexitstatus(st),
+        0,
+        "per-syscall ALLOW did not override the default deny"
+    );
+}
+
+fn t_seccomp_errno_ret_respected() {
+    use crage::config::{Seccomp, SeccompSyscall};
+    const EACCES: i32 = 13;
+    // Default allow, block getpid with errno 13: SEC-4.
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        syscalls: vec![SeccompSyscall {
+            names: vec!["getpid".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(EACCES as u32),
+            args: Vec::new(),
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, crage::seccomp::flags_from_spec(&[]).unwrap()).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        // SAFETY: raw getpid must fail with the configured errno.
+        let r = unsafe { sys::syscall(39) } as i32;
+        let e = sys::errno();
+        unsafe { sys::_exit(if r == -1 && e == EACCES { 0 } else { 1 }) }
+    }
+    let mut st = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut st, 0);
+    }
+    assert_eq!(
+        sys::wexitstatus(st),
+        0,
+        "seccomp errnoRet was not respected"
+    );
+}
+
+fn open_host_pty_master() -> i32 {
+    // SAFETY: raw open of the host ptmx.
+    let fd = unsafe {
+        sys::open(
+            b"/dev/ptmx\0".as_ptr() as *const std::os::raw::c_char,
+            sys::O_RDWR | sys::O_NOCTTY | sys::O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return -1;
+    }
+    let zero: i32 = 0;
+    // SAFETY: unlock the new pty.
+    unsafe { sys::ioctl(fd, sys::TIOCSPTLCK, &zero as *const i32) };
+    fd
+}
+
+fn t_terminal_winsize_copy() {
+    let a = open_host_pty_master();
+    let b = open_host_pty_master();
+    assert!(a >= 0 && b >= 0, "cannot allocate host ptys");
+    let ws = sys::WinSize {
+        ws_row: 40,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert!(crage::terminal::set_winsize(a, &ws));
+    // TTY-3: the size of one terminal propagates to the other.
+    assert!(crage::terminal::copy_winsize(a, b));
+    let got = crage::terminal::get_winsize(b).expect("pty has a size");
+    assert_eq!((got.ws_row, got.ws_col), (40, 100));
+    // SAFETY: close the ptys we opened.
+    unsafe {
+        sys::close(a);
+        sys::close(b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+macro_rules! run_tests {
+    ($($t:ident),* $(,)?) => {{
+        let mut failures = 0usize;
+        $(
+            print!("test {} ... ", stringify!($t));
+            let _ = std::io::stdout().flush();
+            match std::panic::catch_unwind(|| $t()) {
+                Ok(()) => println!("ok"),
+                Err(_) => {
+                    println!("FAILED");
+                    failures += 1;
+                }
+            }
+        )*
+        failures
+    }};
+}
+
+fn main() {
+    let failures = run_tests!(
+        t_spawns_trivial_init_and_reports_live_pid,
+        t_forced_clone_fallback_spawns,
+        t_forced_clone3_spawns,
+        t_user_namespace_maps_privilege_boundary,
+        t_failed_child_is_cleaned_up,
+        t_rootfs_pivot_isolates_and_switches_root,
+        t_no_pivot_still_isolates,
+        t_rootfs_readonly_is_enforced,
+        t_credentials_are_applied,
+        t_userns_single_map_denies_setgroups,
+        t_userns_helper_maps_multi_range_and_groups,
+        t_mounts_tmpfs_bind_masked_and_readonly,
+        t_mount_failure_is_cleaned_up,
+        t_lifecycle_create_state_start_wait_delete,
+        t_run_returns_payload_exit_code,
+        t_duplicate_create_fails_and_leaves_no_state,
+        t_cgroup_placement_freeze_destroy,
+        t_hooks_fire_in_all_phases,
+        t_hook_timeout_is_enforced,
+        t_hook_stdin_and_output_redirection,
+        t_seccomp_blocks_syscall,
+        t_seccomp_allow_overrides_default_deny,
+        t_seccomp_errno_ret_respected,
+        t_terminal_winsize_copy,
+    );
+    if failures > 0 {
+        eprintln!("{failures} engine test(s) failed");
+        std::process::exit(1);
+    }
+    println!("all engine tests passed");
+}
