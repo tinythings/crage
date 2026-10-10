@@ -7,6 +7,7 @@
 //! by another thread and deadlock).
 
 pub mod cli;
+pub mod cloned_binary;
 pub mod commands;
 pub mod config;
 pub mod container;

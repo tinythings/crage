@@ -988,3 +988,215 @@ fn exec_in_running_container() {
     let _ = run(&["--root", root, "kill", "er1"]);
     let _ = run(&["--root", root, "delete", "-f", "er1"]);
 }
+
+// ---- Executable isolation (security/CVE-2019-5736.md, T025) ---------------
+
+fn pid_of(state: &str) -> i32 {
+    state
+        .split("\"pid\"")
+        .nth(1)
+        .and_then(|rest| rest.split(':').nth(1))
+        .and_then(|rest| {
+            rest.trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<i32>()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// The long-lived `created` init must run from a sealed anonymous image, never
+/// the on-disk host runtime binary (INV-1/2/3).
+#[test]
+fn created_init_image_is_sealed_anonymous_memfd() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(b) = busybox_bundle("iso", &["/busybox", "sleep", "30"]) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    let out = run(&["--root", root, "create", "-b", bundle, "iso1"]);
+    assert_eq!(out.status.code(), Some(0), "create: {out:?}");
+
+    let pid = pid_of(&state_of(&b, "iso1"));
+    assert!(pid > 0, "expected a live init pid");
+
+    let exe = format!("/proc/{pid}/exe");
+    let link = std::fs::read_link(&exe).expect("readlink init exe");
+    assert!(
+        link.to_string_lossy().contains("memfd"),
+        "init /proc/exe must be an anonymous memfd, got {link:?}"
+    );
+    let image = std::fs::metadata(&exe).expect("stat init exe");
+    let disk = std::fs::metadata(env!("CARGO_BIN_EXE_crage")).expect("stat runtime");
+    assert_eq!(image.nlink(), 0, "cloned image must have no path/hardlink");
+    assert_ne!(
+        (image.dev(), image.ino()),
+        (disk.dev(), disk.ino()),
+        "init must not be the on-disk runtime binary"
+    );
+
+    let _ = run(&["--root", root, "delete", "-f", "iso1"]);
+}
+
+/// The runtime CLI process (the parent that later forks `exec`/init) must also
+/// run from the cloned image.
+#[test]
+fn runtime_cli_process_runs_from_cloned_image() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(b) = busybox_bundle("cliiso", &["/busybox", "sleep", "30"]) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap().to_owned();
+    let bundle = b.bundle.to_str().unwrap().to_owned();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crage"))
+        .args(["--root", &root, "run", "-b", &bundle, "cliiso1"])
+        .spawn()
+        .expect("spawn crage run");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    let exe = format!("/proc/{}/exe", child.id());
+    let link = std::fs::read_link(&exe).expect("readlink cli exe");
+    assert!(
+        link.to_string_lossy().contains("memfd"),
+        "runtime CLI /proc/exe must be a memfd, got {link:?}"
+    );
+    let image = std::fs::metadata(&exe).expect("stat cli exe");
+    assert_eq!(image.nlink(), 0);
+
+    // SAFETY: signalling our own child.
+    unsafe {
+        sys::kill(child.id() as i32, sys::SIGTERM);
+    }
+    let _ = child.wait();
+}
+
+// ---- Command-scoped isolation (security/CVE-2019-5736.md, T026) -------------
+
+fn strace_available() -> bool {
+    std::process::Command::new("strace")
+        .arg("-V")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Run `crage <args>` under `strace -f -e trace=<syscalls>`; returns the trace
+/// text, or `None` when strace is unavailable.
+fn strace_crage(args: &[&str], syscalls: &str) -> Option<String> {
+    if !strace_available() {
+        return None;
+    }
+    let dir = StateDir::new();
+    let trace = dir.path().join("trace");
+    let trace_arg = format!("trace={syscalls}");
+    // NOTE: deliberately NO `-f`. These commands fork a container init that
+    // stays alive in `created`/`running` state (blocked on `exec.fifo`), so
+    // `strace -f` would follow it and wait forever. The re-exec we assert on
+    // always happens in this initially-traced process, before any fork, so
+    // tracing only the top-level process is sufficient and bounded.
+    let mut child = std::process::Command::new("strace")
+        .arg("-e")
+        .arg(&trace_arg)
+        .arg("-o")
+        .arg(&trace)
+        .arg(env!("CARGO_BIN_EXE_crage"))
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Bounded wait: never let a traced daemon hang the whole suite. If the
+    // trace does not finish, kill it and fail (bounded) rather than block.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait().ok()? {
+            Some(_) => break,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("strace did not terminate within 20s (possible traced-daemon hang)");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    std::fs::read_to_string(&trace).ok()
+}
+
+fn count(hay: &str, needle: &str) -> usize {
+    hay.matches(needle).count()
+}
+
+#[test]
+fn host_only_command_skips_reexecution() {
+    let Some(t) = strace_crage(&["version"], "memfd_create,execveat") else {
+        return;
+    };
+    assert_eq!(
+        count(&t, "crage_cloned"),
+        0,
+        "host-only `version` must not re-execute:\n{t}"
+    );
+    assert_eq!(count(&t, "execveat("), 0, "unexpected execveat:\n{t}");
+}
+
+#[test]
+fn unknown_command_fails_closed_to_isolation() {
+    let Some(t) = strace_crage(&["definitely-not-a-command"], "memfd_create,execveat") else {
+        return;
+    };
+    assert!(
+        count(&t, "crage_cloned") >= 1,
+        "an unclassified command must default to isolation:\n{t}"
+    );
+}
+
+#[test]
+fn create_reexecutes_from_sealed_image() {
+    let Some(b) = busybox_bundle("isocreate", &["/busybox", "sleep", "30"]) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    let Some(t) = strace_crage(&["--root", root, "create", "-b", bundle, "iso-c"], "memfd_create,execveat")
+    else {
+        return;
+    };
+    assert!(
+        count(&t, "crage_cloned") >= 1,
+        "create must re-execute from a sealed memfd:\n{t}"
+    );
+    let _ = run(&["--root", root, "delete", "-f", "iso-c"]);
+}
+
+#[test]
+fn exec_reexecutes_before_joining_namespaces() {
+    let Some(b) = busybox_bundle("isoexec", &["/busybox", "sleep", "30"]) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "iso-e"]).status.code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let Some(t) = strace_crage(&["--root", root, "exec", "iso-e", "/busybox", "true"], "memfd_create,execveat")
+    else {
+        let _ = run(&["--root", root, "delete", "-f", "iso-e"]);
+        return;
+    };
+    assert!(
+        count(&t, "crage_cloned") >= 1,
+        "exec must re-execute before joining namespaces:\n{t}"
+    );
+    let _ = run(&["--root", root, "kill", "iso-e"]);
+    let _ = run(&["--root", root, "delete", "-f", "iso-e"]);
+}

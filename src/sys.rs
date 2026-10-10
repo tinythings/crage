@@ -221,6 +221,18 @@ pub const SYS_CLONE: i64 = 56;
 pub const SYS_CLONE: i64 = 220;
 /// `SYS_clone3` (both x86_64 and aarch64).
 pub const SYS_CLONE3: i64 = 435;
+/// `SYS_memfd_create` on x86_64.
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MEMFD_CREATE: i64 = 319;
+/// `SYS_memfd_create` on aarch64.
+#[cfg(target_arch = "aarch64")]
+pub const SYS_MEMFD_CREATE: i64 = 279;
+/// `SYS_execveat` on x86_64.
+#[cfg(target_arch = "x86_64")]
+pub const SYS_EXECVEAT: i64 = 322;
+/// `SYS_execveat` on aarch64.
+#[cfg(target_arch = "aarch64")]
+pub const SYS_EXECVEAT: i64 = 281;
 
 /// `AF_UNIX`.
 pub const AF_UNIX: i32 = 1;
