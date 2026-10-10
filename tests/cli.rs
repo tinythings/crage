@@ -1200,3 +1200,52 @@ fn exec_reexecutes_before_joining_namespaces() {
     let _ = run(&["--root", root, "kill", "iso-e"]);
     let _ = run(&["--root", root, "delete", "-f", "iso-e"]);
 }
+
+// ---- T028 cgroup cleanup ---------------------------------------------------
+
+/// Current cgroup v2 directory (hybrid or unified), if determinable.
+fn cgroup_v2_dir() -> Option<std::path::PathBuf> {
+    let content = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let cur = content
+        .lines()
+        .find(|l| l.starts_with("0::"))?
+        .splitn(3, ':')
+        .nth(2)?
+        .trim_start_matches('/')
+        .to_owned();
+    for root in ["/sys/fs/cgroup/unified", "/sys/fs/cgroup"] {
+        let dir = std::path::Path::new(root).join(&cur);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// `delete` must remove the container's cgroup directory (no leaks). Runs only
+/// where a cgroup-v2 hierarchy is readable.
+#[test]
+fn delete_removes_container_cgroup() {
+    let Some(b) = busybox_bundle("cgclean", &["/busybox", "sleep", "30"]) else {
+        return;
+    };
+    let Some(cg) = cgroup_v2_dir() else {
+        eprintln!("skipping: no readable cgroup v2 hierarchy");
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    let id = "cgclean1";
+    let cgdir = cg.join(id);
+
+    assert_eq!(
+        run(&["--root", root, "create", "-b", bundle, id]).status.code(),
+        Some(0)
+    );
+    assert!(cgdir.is_dir(), "cgroup dir not created: {cgdir:?}");
+    assert_eq!(
+        run(&["--root", root, "delete", "-f", id]).status.code(),
+        Some(0)
+    );
+    assert!(!cgdir.exists(), "cgroup dir leaked after delete: {cgdir:?}");
+}
