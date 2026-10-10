@@ -1178,6 +1178,58 @@ fn t_terminal_winsize_copy() {
     }
 }
 
+fn t_systemd_transient_scope() {
+    if !crage::systemd::session_available() {
+        eprintln!("skip: no D-Bus session bus (systemd user manager unavailable)");
+        return;
+    }
+    use crage::systemd::{scope_and_slice, SystemdManager, PVal};
+
+    let mut child = std::process::Command::new("/bin/busybox")
+        .args(["sleep", "30"])
+        .spawn()
+        .or_else(|_| std::process::Command::new("sleep").arg("30").spawn())
+        .expect("spawn helper process");
+
+    let id = format!("t024-{}", std::process::id());
+    let (unit, slice) = scope_and_slice(&id, None, true);
+    let mut mgr = SystemdManager::connect_user().expect("connect to systemd user manager");
+    let _ = mgr.stop(&unit); // clean any stale unit
+
+    mgr.start_scope(&unit, &slice, &[child.id()], None)
+        .expect("StartTransientUnit");
+
+    let path = mgr
+        .unit_path(&unit)
+        .expect("GetUnit")
+        .expect("scope exists after start");
+    let state = mgr
+        .get_string_property(&path, "ActiveState")
+        .expect("read ActiveState");
+    assert_eq!(state, "active", "transient scope is not active");
+
+    // CR-10: resource properties are applied to the scope.
+    mgr.set_properties(
+        &unit,
+        &[("MemoryMax".to_string(), PVal::U64(64 * 1024 * 1024))],
+    )
+    .expect("SetUnitProperties");
+    let got = mgr
+        .get_u64_property(&path, "org.freedesktop.systemd1.Scope", "MemoryMax")
+        .expect("read MemoryMax");
+    assert_eq!(got, 64 * 1024 * 1024, "MemoryMax not applied");
+
+    // Destroy stops the unit.
+    mgr.stop(&unit).expect("StopUnit");
+    assert!(
+        mgr.unit_path(&unit).expect("GetUnit").is_none(),
+        "unit still present after stop"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
@@ -1225,6 +1277,7 @@ fn main() {
         t_seccomp_allow_overrides_default_deny,
         t_seccomp_errno_ret_respected,
         t_terminal_winsize_copy,
+        t_systemd_transient_scope,
     );
     if failures > 0 {
         eprintln!("{failures} engine test(s) failed");
