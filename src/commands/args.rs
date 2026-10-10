@@ -148,6 +148,34 @@ impl Command {
         })
     }
 
+    /// Whether this command requires executable isolation (a sealed-memfd
+    /// re-exec) before it runs.
+    ///
+    /// Only commands whose call path can enter container-controlled namespaces
+    /// or execute container/attacker-controlled filesystem content require it:
+    /// `create`/`run` (which `clone` the container init) and `exec` (which
+    /// `setns` into a running container). See `security/CVE-2019-5736.md`.
+    ///
+    /// The match lists the **host-only** commands explicitly and negates them,
+    /// so any newly added `Command` variant (or a command not updated here)
+    /// defaults to `true` and fails closed.
+    pub fn requires_isolation(self) -> bool {
+        !matches!(
+            self,
+            Command::State
+                | Command::Spec
+                | Command::List
+                | Command::Ps
+                | Command::Start
+                | Command::Kill
+                | Command::Delete
+                | Command::Pause
+                | Command::Resume
+                | Command::Update
+                | Command::Version
+        )
+    }
+
     /// Canonical command name (used in diagnostics and arity errors).
     pub fn name(self) -> &'static str {
         match self {
