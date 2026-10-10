@@ -1,0 +1,30 @@
+[package]
+name = "crage"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.74"
+description = "CRAGE: Container Runtime And Guard Engine — an OCI runtime implemented from spec/"
+publish = false
+
+[[bin]]
+name = "crage"
+path = "src/main.rs"
+
+# Fork/clone tests run sequentially in a single-threaded process (a multithreaded
+# libtest harness can deadlock a forked child on an inherited lock).
+[[test]]
+name = "engine"
+path = "tests/engine.rs"
+harness = false
+
+# Release profile per spec/RUST_IMPLEMENTATION.md §1.
+# panic=abort is required for cleanup determinism (no unwinding across clone/fork).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"
