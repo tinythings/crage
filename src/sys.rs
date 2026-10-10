@@ -132,6 +132,8 @@ extern "C" {
     pub fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
     /// Set a resource limit.
     pub fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+    /// Read a clock (`CLOCK_MONOTONIC` for the startup timing instrumentation).
+    pub fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
     /// Get terminal attributes.
     pub fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     /// Set terminal attributes.
@@ -255,6 +257,17 @@ pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
 pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 /// `RLIMIT_NOFILE`.
 pub const RLIMIT_NOFILE: i32 = 7;
+/// `CLOCK_MONOTONIC`.
+pub const CLOCK_MONOTONIC: i32 = 1;
+/// `struct timespec`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Timespec {
+    /// Seconds.
+    pub tv_sec: i64,
+    /// Nanoseconds.
+    pub tv_nsec: i64,
+}
 /// `struct rlimit`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
