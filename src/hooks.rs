@@ -129,8 +129,9 @@ fn run_raw(
     }
 
     if pid == 0 {
-        // Hook child: wire up stdin/stdout/stderr and exec.
-        // SAFETY: raw fd manipulation and exec.
+        // Hook child: wire up stdin/stdout/stderr, drop every other inherited
+        // descriptor, then exec so the hook sees only stdio.
+        // SAFETY: raw fd manipulation.
         unsafe {
             sys::dup2(pipe_in[0], 0);
             if out_fd >= 0 {
@@ -141,6 +142,14 @@ fn run_raw(
             }
             sys::close(pipe_in[0]);
             sys::close(pipe_in[1]);
+        }
+        let mut keep: [i32; 0] = [];
+        if crate::process::close_inherited_fds(&mut keep).is_err() {
+            // SAFETY: child exits without unwinding.
+            unsafe { sys::_exit(127) }
+        }
+        // SAFETY: valid COW pointers; exec replaces the image.
+        unsafe {
             if !cwd.to_bytes().is_empty() {
                 sys::chdir(cwd.as_ptr());
             }
