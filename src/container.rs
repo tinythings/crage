@@ -874,6 +874,23 @@ pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
         return Err(CrageError::new(sys::errno(), "fork"));
     }
     if pid == 0 {
+        // Child: drop inherited host descriptors before entering the container
+        // namespaces, keeping only the namespace descriptors used by the
+        // `setns` calls below (they are `O_CLOEXEC` and are released at the
+        // payload `execve`). This prevents host descriptors from leaking into
+        // an `exec`-ed process.
+        let mut keep = [0i32; 16];
+        let mut n = 0usize;
+        for (flag, file) in &ns {
+            if *flag != 0 && n < keep.len() {
+                keep[n] = file.as_raw_fd();
+                n += 1;
+            }
+        }
+        if crate::process::close_inherited_fds(&mut keep[..n]).is_err() {
+            // SAFETY: `exec` runtime failure code (spec/subsystems/cli.md).
+            unsafe { sys::_exit(255) }
+        }
         // Child: join namespaces, then fork so a joined PID namespace applies.
         for (flag, file) in &ns {
             if *flag != 0 {
