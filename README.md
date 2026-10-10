@@ -1,7 +1,8 @@
 # CRAGE — Container Runtime And Guard Engine
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
+![Rust](https://img.shields.io/badge/rust-%23000000.svg?logo=rust&logoColor=white)
+![MSRV](https://img.shields.io/badge/MSRV-1.74-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 
 **CRAGE** is a small, self-contained **OCI container runtime** written in Rust.
