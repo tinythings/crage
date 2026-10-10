@@ -26,6 +26,7 @@ pub mod seccomp;
 pub mod signals;
 pub mod systemd;
 pub mod terminal;
+pub mod timing;
 pub mod spec;
 pub mod status;
 pub mod sys;
