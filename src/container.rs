@@ -918,7 +918,15 @@ fn ns_flag(name: &str) -> i32 {
 ///
 /// Runtime errors (join/exec setup) return `Err` and the CLI maps them to exit
 /// 255; the exec'd process's own exit status is returned on success.
-pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
+///
+/// Only the namespaces declared by the container's `config.json` are joined.
+/// Joining every namespace visible under `/proc/<pid>/ns/*` is wrong: namespaces
+/// the container did not request (e.g. `net`/`cgroup` in a bundle without them)
+/// resolve to mount-points owned by the *host* user namespace, and after
+/// `setns(CLONE_NEWUSER)` the process cannot re-acquire `CAP_SYS_ADMIN` in the
+/// ancestor user namespace — the kernel returns `EPERM`. This is what made
+/// rootless `exec` fail against the benchmark bundle.
+pub fn exec(ctx: &Context, config: &crate::config::Config, process: &crate::config::Process) -> Result<i32> {
     let run_dir = ctx.run_dir();
     let st = status::read_status(&run_dir, &ctx.id)?;
     if !liveness::is_container_running(st.pid, st.process_start_time)? {
@@ -936,13 +944,31 @@ pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
         }
     }
 
-    // Open the container's namespace fds (user first, pid last; `process-creation.md` §7.5).
-    let order = ["user", "ipc", "uts", "net", "cgroup", "mnt", "pid"];
-    let mut ns = Vec::new();
-    for name in order {
-        let path = format!("/proc/{}/ns/{}", st.pid, name);
-        if let Ok(file) = std::fs::File::open(&path) {
-            ns.push((ns_flag(name), file));
+    // Join only the namespaces the container declares, in config order (the
+    // container command runs with `user` first and `pid` last; `process-creation.md`
+    // §7.5). A declared namespace with an explicit `path` joins that path;
+    // otherwise the container init's namespace is used.
+    let mut ns: Vec<(i32, CString, std::fs::File)> = Vec::new();
+    if let Some(linux) = config.linux.as_ref() {
+        for entry in &linux.namespaces {
+            let flag = ns_flag_config(&entry.typ);
+            if flag == 0 {
+                continue;
+            }
+            let path = if let Some(p) = entry.path.as_deref() {
+                std::borrow::Cow::Borrowed(p)
+            } else {
+                // The kernel names the mount namespace `mnt` (`/proc/<pid>/ns/mnt`),
+                // while the OCI type is `mount`.
+                let ns_name = if entry.typ == "mount" { "mnt" } else { &entry.typ };
+                std::borrow::Cow::Owned(format!("/proc/{}/ns/{}", st.pid, ns_name))
+            };
+            let Ok(path_c) = CString::new(path.as_bytes()) else {
+                continue;
+            };
+            if let Ok(file) = std::fs::File::open(path.as_ref()) {
+                ns.push((flag, path_c, file));
+            }
         }
     }
 
@@ -971,12 +997,22 @@ pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
     .unwrap_or_default();
     let exec = args[0].clone();
 
+    // Error pipe: the child reports the failing `setns` (errno) so the CLI can
+    // print a diagnostic instead of a silent 255.
+    let pipe_fds = set_cloexec_pipe()?;
+    let (err_read, err_write) = (pipe_fds[0], pipe_fds[1]);
+
     // SAFETY: single-threaded caller.
     let pid = unsafe { sys::fork() };
     if pid < 0 {
+        unsafe {
+            sys::close(err_read);
+            sys::close(err_write);
+        }
         return Err(CrageError::new(sys::errno(), "fork"));
     }
     if pid == 0 {
+        unsafe { sys::close(err_read) };
         // Child: drop inherited host descriptors before entering the container
         // namespaces, keeping only the namespace descriptors used by the
         // `setns` calls below (they are `O_CLOEXEC` and are released at the
@@ -984,30 +1020,31 @@ pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
         // an `exec`-ed process.
         let mut keep = [0i32; 16];
         let mut n = 0usize;
-        for (flag, file) in &ns {
-            if *flag != 0 && n < keep.len() {
+        for (_, _, file) in &ns {
+            if n < keep.len() {
                 keep[n] = file.as_raw_fd();
                 n += 1;
             }
         }
         if crate::process::close_inherited_fds(&mut keep[..n]).is_err() {
+            let _ = report_exec_failure(err_write, 0, b"", 0);
             // SAFETY: `exec` runtime failure code (spec/subsystems/cli.md).
             unsafe { sys::_exit(255) }
         }
         // Child: join namespaces, then fork so a joined PID namespace applies.
-        for (flag, file) in &ns {
-            if *flag != 0 {
-                // SAFETY: setns with a valid ns fd. Joining must succeed; on
-                // failure the exec'd process would otherwise run in the host
-                // namespaces, so abort with the exec runtime code.
-                if unsafe { sys::setns(file.as_raw_fd(), *flag) } < 0 {
-                    unsafe { sys::_exit(255) }
-                }
+        for (flag, path, file) in &ns {
+            // SAFETY: setns with a valid ns fd. Joining must succeed; on
+            // failure the exec'd process would otherwise run in the host
+            // namespaces, so abort with the exec runtime code.
+            if unsafe { sys::setns(file.as_raw_fd(), *flag) } < 0 {
+                let _ = report_exec_failure(err_write, sys::errno(), path.as_bytes(), *flag);
+                unsafe { sys::_exit(255) }
             }
         }
         // SAFETY: single-threaded.
         let inner = unsafe { sys::fork() };
         if inner < 0 {
+            let _ = report_exec_failure(err_write, sys::errno(), b"fork", 0);
             unsafe { sys::_exit(255) }
         }
         if inner != 0 {
@@ -1029,6 +1066,9 @@ pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
             sys::_exit(127)
         }
     }
+    // Parent: keep the read end, drop the write end so `read` sees EOF when the
+    // child exits without reporting.
+    unsafe { sys::close(err_write) };
 
     let mut status = 0i32;
     loop {
@@ -1040,9 +1080,151 @@ pub fn exec(ctx: &Context, process: &crate::config::Process) -> Result<i32> {
         if r < 0 && sys::errno() == sys::EINTR {
             continue;
         }
+        unsafe { sys::close(err_read) };
         return Err(CrageError::new(sys::errno(), "waitpid"));
     }
+    let errno = read_exec_failure(err_read);
+    unsafe { sys::close(err_read) };
+    if let Some((errno, what)) = errno {
+        return Err(CrageError::new(
+            errno,
+            format!("exec: join `{what}` failed"),
+        ));
+    }
     Ok(sys::wexitstatus(status))
+}
+
+/// Map an OCI namespace `type` to its `CLONE_*` flag; 0 when unknown.
+fn ns_flag_config(typ: &str) -> i32 {
+    use crate::namespaces::*;
+    match typ {
+        "user" => CLONE_NEWUSER,
+        "ipc" => CLONE_NEWIPC,
+        "uts" => CLONE_NEWUTS,
+        "net" => CLONE_NEWNET,
+        "cgroup" => CLONE_NEWCGROUP,
+        "mount" | "mnt" => CLONE_NEWNS,
+        "pid" => CLONE_NEWPID,
+        _ => 0,
+    }
+}
+
+/// Create a pipe with `FD_CLOEXEC` on both ends and `O_NONBLOCK` on the read
+/// end (the parent drains it after the child exits; it must never block).
+fn set_cloexec_pipe() -> Result<[i32; 2]> {
+    let mut fds = [0i32; 2];
+    // SAFETY: valid out pointer.
+    if unsafe { sys::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(CrageError::new(sys::errno(), "pipe"));
+    }
+    let mut fail_errno = 0;
+    for fd in fds {
+        // SAFETY: `fcntl(F_SETFD)` on a fresh fd; errors are fatal here so the
+        // fds cannot leak into the payload.
+        if unsafe { sys::fcntl(fd, sys::F_SETFD, sys::FD_CLOEXEC) } < 0 {
+            fail_errno = sys::errno();
+            break;
+        }
+    }
+    if fail_errno == 0 {
+        // SAFETY: `fcntl(F_SETFL)` on the read end of a pipe we own.
+        if unsafe { sys::fcntl(fds[0], sys::F_SETFL, sys::O_NONBLOCK) } < 0 {
+            fail_errno = sys::errno();
+        }
+    }
+    if fail_errno != 0 {
+        unsafe {
+            sys::close(fds[0]);
+            sys::close(fds[1]);
+        }
+        return Err(CrageError::new(fail_errno, "fcntl on exec error pipe"));
+    }
+    Ok(fds)
+}
+
+/// Child side of the exec error pipe: write the errno, the text length and the
+/// text. Async-signal-safe: only raw syscalls, no allocation. A no-op when the
+/// pipe is already gone (`EPIPE` is ignored).
+fn report_exec_failure(fd: i32, errno: i32, what: &[u8], flag: i32) -> isize {
+    let mut header = [0u8; 8];
+    header[0..4].copy_from_slice(&errno.to_le_bytes());
+    header[4..8].copy_from_slice(&(what.len() as u32).to_le_bytes());
+    let mut wrote = write_all(fd, &header);
+    if wrote >= 0 {
+        if !what.is_empty() {
+            wrote = write_all(fd, what);
+        }
+        if wrote >= 0 {
+            wrote = write_all(fd, &flag.to_le_bytes());
+        }
+    }
+    wrote
+}
+
+fn write_all(fd: i32, buf: &[u8]) -> isize {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let n = unsafe {
+            sys::write(
+                fd,
+                buf[off..].as_ptr() as *const core::ffi::c_void,
+                buf.len() - off,
+            )
+        };
+        if n < 0 {
+            if sys::errno() == sys::EINTR {
+                continue;
+            }
+            return -1;
+        }
+        off += n as usize;
+    }
+    off as isize
+}
+
+/// Parent side: read the failure record, if any. Non-blocking; returns after
+/// the first `EAGAIN` or `EOF`.
+fn read_exec_failure(fd: i32) -> Option<(i32, String)> {
+    let mut buf = [0u8; 300];
+    let mut len = 0usize;
+    loop {
+        let n = unsafe {
+            sys::read(
+                fd,
+                buf[len..].as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() - len,
+            )
+        };
+        if n < 0 {
+            if sys::errno() == sys::EINTR {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        len += n as usize;
+        if len >= 8 {
+            let text_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            if len >= 8 + text_len + 4 {
+                break;
+            }
+        }
+        if len >= buf.len() {
+            break;
+        }
+    }
+    if len < 12 {
+        return None;
+    }
+    let errno = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let text_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    if len < 8 + text_len + 4 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf[8..8 + text_len]).into_owned();
+    Some((errno, text))
 }
 
 /// `delete`: remove the state directory, killing a running init unless stopped.
