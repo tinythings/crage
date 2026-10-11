@@ -968,7 +968,11 @@ fn exec_on_created_exits_255() {
 
 #[test]
 fn exec_in_running_container() {
-    let Some(b) = busybox_bundle("execrun", &["/busybox", "sleep", "30"]) else {
+    let Some(b) = busybox_bundle_ns(
+        "execrun",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
         return;
     };
     let root = b.run.to_str().unwrap();
@@ -979,14 +983,66 @@ fn exec_in_running_container() {
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
     let out = run(&["--root", root, "exec", "er1", "/busybox", "echo", "hi"]);
-    // As non-root the join fails (EPERM) -> 255; with privileges it would be 0.
+    // The bundle declares user/mount/pid/uts/ipc namespaces (no net/cgroup), so
+    // exec must join exactly those and succeed unprivileged.
+    assert_eq!(out.status.code(), Some(0), "exec: {:?}", out);
     assert!(
-        out.status.code() == Some(0) || out.status.code() == Some(255),
-        "unexpected exec exit: {:?}",
+        String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "exec output: {:?}",
         out
     );
     let _ = run(&["--root", root, "kill", "er1"]);
     let _ = run(&["--root", root, "delete", "-f", "er1"]);
+}
+
+/// Regression: `exec` must join only the config-declared namespaces. Joining
+/// `/proc/<pid>/ns/net` or `.../cgroup` for a container that did not create
+/// them means joining *host* namespaces, which is EPERM once the container's
+/// user namespace has been joined (T017; benchmark PERF-3 exclusion).
+#[test]
+fn exec_without_net_namespace_succeeds_unprivileged() {
+    let Some(b) = busybox_bundle_ns(
+        "execnonet",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "en1"]).status.code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    // The payload's own exit code must propagate (not the runtime's 255).
+    let out = run(&["--root", root, "exec", "en1", "/busybox", "sh", "-c", "exit 3"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "exec payload exit must propagate: {:?}",
+        out
+    );
+
+    // The payload must run from the container rootfs with the container's
+    // namespaces: `/busybox` exists there and the container has its own UTS
+    // namespace while the host's uts ns differs.
+    let out = run(&["--root", root, "exec", "en1", "/busybox", "echo", "from-container"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "payload must run against the container rootfs: {:?}",
+        out
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("from-container"),
+        "payload produced no output: {:?}",
+        out
+    );
+
+    let _ = run(&["--root", root, "kill", "en1"]);
+    let _ = run(&["--root", root, "delete", "-f", "en1"]);
 }
 
 // ---- Executable isolation (security/CVE-2019-5736.md, T025) ---------------
@@ -1199,4 +1255,93 @@ fn exec_reexecutes_before_joining_namespaces() {
     );
     let _ = run(&["--root", root, "kill", "iso-e"]);
     let _ = run(&["--root", root, "delete", "-f", "iso-e"]);
+}
+
+// ---- T028 cgroup cleanup ---------------------------------------------------
+
+/// Current cgroup v2 directory (hybrid or unified), if determinable.
+fn cgroup_v2_dir() -> Option<std::path::PathBuf> {
+    let content = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let cur = content
+        .lines()
+        .find(|l| l.starts_with("0::"))?
+        .splitn(3, ':')
+        .nth(2)?
+        .trim_start_matches('/')
+        .to_owned();
+    for root in ["/sys/fs/cgroup/unified", "/sys/fs/cgroup"] {
+        let dir = std::path::Path::new(root).join(&cur);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// `delete` must remove the container's cgroup directory (no leaks). Runs only
+/// where a cgroup-v2 hierarchy is readable.
+#[test]
+fn delete_removes_container_cgroup() {
+    let Some(b) = busybox_bundle("cgclean", &["/busybox", "sleep", "30"]) else {
+        return;
+    };
+    let Some(cg) = cgroup_v2_dir() else {
+        eprintln!("skipping: no readable cgroup v2 hierarchy");
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    let id = "cgclean1";
+    let cgdir = cg.join(id);
+
+    assert_eq!(
+        run(&["--root", root, "create", "-b", bundle, id]).status.code(),
+        Some(0)
+    );
+    assert!(cgdir.is_dir(), "cgroup dir not created: {cgdir:?}");
+    assert_eq!(
+        run(&["--root", root, "delete", "-f", id]).status.code(),
+        Some(0)
+    );
+    assert!(!cgdir.exists(), "cgroup dir leaked after delete: {cgdir:?}");
+}
+
+/// A `create` that fails during child setup (here: a bind mount with a
+/// nonexistent source) must not leak its prepared cgroup (T028 regression).
+#[test]
+fn failed_create_does_not_leak_cgroup() {
+    let Some(cg) = cgroup_v2_dir() else {
+        eprintln!("skipping: no readable cgroup v2 hierarchy");
+        return;
+    };
+    let dir = StateDir::new();
+    let bundle = dir.path().join("badm");
+    let rootfs = bundle.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    if std::fs::copy("/bin/busybox", rootfs.join("busybox")).is_err() {
+        return;
+    }
+    let config = r#"{"ociVersion":"1.0.0","process":{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","true"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false},"root":{"path":"rootfs","readonly":false},"mounts":[{"destination":"/mnt","type":"bind","source":"/no/such/source","options":["rbind"]}],"linux":{"namespaces":[{"type":"user"},{"type":"mount"}]}}"#;
+    std::fs::write(bundle.join("config.json"), config).unwrap();
+    let run_root = dir.path().join("run");
+    let id = "badm1";
+    let out = run(&[
+        "--root",
+        run_root.to_str().unwrap(),
+        "create",
+        "-b",
+        bundle.to_str().unwrap(),
+        id,
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "bad-mount create should fail: {out:?}"
+    );
+    let cgdir = cg.join(id);
+    assert!(
+        !cgdir.exists(),
+        "failed create leaked cgroup: {}",
+        cgdir.display()
+    );
 }

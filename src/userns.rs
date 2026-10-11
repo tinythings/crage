@@ -62,8 +62,81 @@ fn run_helper(helper: &str, pid: i32, map: &str) -> std::result::Result<(), Stri
     }
 }
 
+/// Opt-in userns-mapping diagnostics (`CRAGE_DEBUG_USERNS=1`). Off by default;
+/// only runs on the parent (CLI) side, before the payload exec.
+fn userns_debug(args: std::fmt::Arguments) {
+    if std::env::var_os("CRAGE_DEBUG_USERNS").is_some() {
+        eprintln!("CRAGE_USERNS {args}");
+    }
+}
+
+fn userns_debug_on() -> bool {
+    std::env::var_os("CRAGE_DEBUG_USERNS").is_some()
+}
+
+fn read_trim(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|e| format!("<err {}>", e.raw_os_error().unwrap_or(0)))
+}
+
+/// Snapshot the target process's identity, id-map/setgroups state, caps and
+/// parentage, so a `setgroups`/map failure can be attributed without assuming
+/// PID reuse or a pre-existing `gid_map`. Best-effort; never fails.
+fn proc_state(pid: i32) -> String {
+    let base = format!("/proc/{pid}");
+    if !std::path::Path::new(&base).exists() {
+        return format!("/proc/{pid} absent");
+    }
+    let status = std::fs::read_to_string(format!("{base}/status")).unwrap_or_default();
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()))
+            .unwrap_or_default()
+    };
+    let stat = std::fs::read_to_string(format!("{base}/stat")).unwrap_or_default();
+    // starttime is field 22; fields after the (possibly space-bearing) comm
+    // field resume at index 0 in the remainder after the last ')'.
+    let starttime = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| {
+            rest.split_whitespace()
+                .nth(19)
+                .unwrap_or("?")
+                .to_string()
+        })
+        .unwrap_or_else(|| "?".to_string());
+    format!(
+        "name={} ppid={} nspid={} capeff={} starttime={} setgroups={:?} gid_map={:?} uid_map={:?}",
+        field("Name:"),
+        field("PPid:"),
+        field("NSpid:"),
+        field("CapEff:"),
+        starttime,
+        read_trim(&format!("{base}/setgroups")),
+        read_trim(&format!("{base}/gid_map")),
+        read_trim(&format!("{base}/uid_map")),
+    )
+}
+
 fn deny_setgroups(pid: i32) -> Result<()> {
-    std::fs::write(format!("/proc/{pid}/setgroups"), b"deny").map_err(|e| {
+    if userns_debug_on() {
+        userns_debug(format_args!(
+            "deny_setgroups pid={pid} self={} before: {}",
+            std::process::id(),
+            proc_state(pid)
+        ));
+    }
+    let res = std::fs::write(format!("/proc/{pid}/setgroups"), b"deny");
+    if userns_debug_on() {
+        userns_debug(format_args!(
+            "deny_setgroups pid={pid} errno={:?} after: {}",
+            res.as_ref().err().map(|e| e.raw_os_error().unwrap_or(0)),
+            proc_state(pid)
+        ));
+    }
+    res.map_err(|e| {
         CrageError::new(
             e.raw_os_error().unwrap_or(0),
             format!("write to `/proc/{pid}/setgroups`"),
@@ -96,7 +169,13 @@ fn write_id_map(
     }
 
     let path = format!("/proc/{pid}/{map_name}");
-    match std::fs::write(&path, map) {
+    let first = std::fs::write(&path, map);
+    userns_debug(format_args!(
+        "write_id_map {map_name} pid={pid} map={:?} -> {:?}",
+        map.trim(),
+        first.as_ref().err().map(|e| e.raw_os_error().unwrap_or(0))
+    ));
+    match first {
         Ok(()) => Ok(()),
         Err(_) if is_single(mappings, host_id, container_id) => {
             if !skip_if_setgroups_denied || !*deny_already_done {
@@ -145,6 +224,15 @@ pub fn write_userns_maps(pid: i32, setup: Option<&UsernsSetup>) -> Result<()> {
         format_mappings(gid_mappings)
     };
 
+    userns_debug(format_args!(
+        "write_userns_maps pid={pid} self={} ppid={} euid={} egid={} uid_map={:?} gid_map={:?}",
+        std::process::id(),
+        unsafe { sys::getppid() },
+        host_uid,
+        host_gid,
+        uid_map.trim(),
+        gid_map.trim()
+    ));
     let mut deny_done = false;
     let skip_helper = setup.map(|s| s.skip_idmap_helpers).unwrap_or(false);
     write_id_map(

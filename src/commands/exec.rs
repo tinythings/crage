@@ -16,10 +16,12 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
     let id = lifecycle::id_from(scanned)?;
     let run_dir = status::resolve_run_dir(global.root.as_deref());
 
-    // Inherit the container's process security fields from the persisted config.
-    let mut process = Config::load_file(&run_dir.join(&id).join(status::CONFIG_FILE))
-        .ok()
-        .and_then(|c| c.process)
+    // Inherit the container's process security fields and its namespace list
+    // from the persisted config (required to join the right namespaces).
+    let config = Config::load_file(&run_dir.join(&id).join(status::CONFIG_FILE)).ok();
+    let mut process = config
+        .as_ref()
+        .and_then(|c| c.process.clone())
         .unwrap_or_default();
 
     let positionals = scanned.positionals();
@@ -39,7 +41,16 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
     }
 
     let ctx = lifecycle::simple_context(global, id);
-    match container::exec(&ctx, &process) {
+    let result = match config.as_ref() {
+        Some(config) => container::exec(&ctx, config, &process),
+        // No persisted config (corrupt/missing): exec cannot know which
+        // namespaces to join, so fail closed instead of guessing.
+        None => Err(CrageError::new(
+            0,
+            "container config.json is missing or unreadable",
+        )),
+    };
+    match result {
         Ok(code) => Ok(code as u8),
         Err(e) => {
             crate::log::error(e.errno, format_args!("crage: {}", e.message));

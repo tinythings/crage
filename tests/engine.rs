@@ -92,7 +92,7 @@ fn parse_triple(bytes: &[u8]) -> Option<(u32, u32, u32)> {
 }
 
 fn spawn_and_wait(plan: &namespaces::NamespacePlan, strategy: CloneStrategy, entry: EntryFn) -> i32 {
-    let Spawned { pid, sync } = spawn_init(plan, None, strategy, entry).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init(plan, None, strategy, entry).unwrap();
     assert!(pid > 0, "expected a positive pid, got {pid}");
     // SAFETY: `kill(pid, 0)` only probes existence.
     assert_eq!(unsafe { sys::kill(pid, 0) }, 0, "reported pid is not live");
@@ -205,7 +205,7 @@ fn t_rootfs_pivot_isolates_and_switches_root() {
         rootfs: Some(rootfs_setup),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync } =
+    let Spawned { pid, sync, .. } =
         spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_isolation)
             .unwrap();
     let mut status = 0i32;
@@ -279,7 +279,7 @@ fn t_no_pivot_still_isolates() {
         rootfs: Some(rootfs_setup),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync } =
+    let Spawned { pid, sync, .. } =
         spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_isolation)
             .unwrap();
     let mut status = 0i32;
@@ -311,7 +311,7 @@ fn t_rootfs_readonly_is_enforced() {
         rootfs: Some(rootfs_setup),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync } =
+    let Spawned { pid, sync, .. } =
         spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_readonly)
             .unwrap();
     let mut status = 0i32;
@@ -369,7 +369,7 @@ fn t_credentials_are_applied() {
         }),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync } =
+    let Spawned { pid, sync, .. } =
         spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_capabilities).unwrap();
     let mut status = 0i32;
     // SAFETY: `status` is a valid out pointer.
@@ -440,7 +440,7 @@ fn t_userns_single_map_denies_setgroups() {
         }),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync } = spawn_init_with(
+    let Spawned { pid, sync, .. } = spawn_init_with(
         &plan,
         Some(&setup),
         None,
@@ -658,7 +658,7 @@ fn t_mounts_tmpfs_bind_masked_and_readonly() {
         },
     ];
     let plan = namespaces::plan(&ns, 0).unwrap();
-    let Spawned { pid, sync } =
+    let Spawned { pid, sync, .. } =
         spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_mounts).unwrap();
     let mut status = 0i32;
     // SAFETY: `status` is a valid out pointer.

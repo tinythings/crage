@@ -13,6 +13,8 @@ extern "C" {
     pub fn kill(pid: i32, sig: i32) -> i32;
     /// Return the calling process id.
     pub fn getpid() -> i32;
+    /// Return the calling process's parent id.
+    pub fn getppid() -> i32;
     /// Return the effective user id.
     pub fn geteuid() -> u32;
     /// Return the effective group id.
@@ -132,6 +134,8 @@ extern "C" {
     pub fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
     /// Set a resource limit.
     pub fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+    /// Read a clock (`CLOCK_MONOTONIC` for the startup timing instrumentation).
+    pub fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
     /// Get terminal attributes.
     pub fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     /// Set terminal attributes.
@@ -202,6 +206,8 @@ pub const EPERM: i32 = 1;
 pub const EINVAL: i32 = 22;
 /// `ENOSYS`.
 pub const ENOSYS: i32 = 38;
+/// `EPIPE`.
+pub const EPIPE: i32 = 32;
 
 /// `struct pollfd`.
 #[repr(C)]
@@ -214,6 +220,8 @@ pub struct PollFd {
 
 /// `POLLIN`.
 pub const POLLIN: i16 = 1;
+/// `POLLPRI` (used for `cgroup.events`).
+pub const POLLPRI: i16 = 2;
 /// `POLLOUT`.
 pub const POLLOUT: i16 = 4;
 /// `POLLERR`.
@@ -255,6 +263,17 @@ pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
 pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 /// `RLIMIT_NOFILE`.
 pub const RLIMIT_NOFILE: i32 = 7;
+/// `CLOCK_MONOTONIC`.
+pub const CLOCK_MONOTONIC: i32 = 1;
+/// `struct timespec`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Timespec {
+    /// Seconds.
+    pub tv_sec: i64,
+    /// Nanoseconds.
+    pub tv_nsec: i64,
+}
 /// `struct rlimit`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -347,6 +366,10 @@ pub const O_DIRECTORY: i32 = 0o200000;
 pub const SOCK_STREAM: i32 = 1;
 /// `F_SETFL`.
 pub const F_SETFL: i32 = 4;
+/// `F_SETFD`.
+pub const F_SETFD: i32 = 2;
+/// `FD_CLOEXEC`.
+pub const FD_CLOEXEC: i32 = 1;
 
 /// `TIOCSCTTY` — set the controlling terminal.
 pub const TIOCSCTTY: u64 = 0x540E;

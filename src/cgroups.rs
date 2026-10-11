@@ -10,7 +10,17 @@
 use crate::error::{CrageError, Result};
 use crate::spec::{detect_cgroup_mode, CgroupMode};
 use crate::sys;
+use std::ffi::CString;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+/// `O_PATH`.
+const O_PATH: i32 = 0o10000000;
+/// `EBUSY` (cgroup `rmdir` while still populated).
+const EBUSY: i32 = 16;
+/// `ENOTEMPTY`.
+const ENOTEMPTY: i32 = 39;
 
 /// The v2 hierarchy root for the detected mode (`cgroups.md` §7.1).
 fn v2_root(mode: CgroupMode) -> Result<&'static str> {
@@ -97,6 +107,22 @@ impl Cgroup {
         rootless && cgroups_path.is_none()
     }
 
+    /// Open the cgroup directory as an `O_PATH` dirfd for `clone3(CLONE_INTO_CGROUP)`
+    /// so the init is born in the cgroup (`process-creation.md` §7.2).
+    pub fn open_dirfd(&self) -> Result<RawFd> {
+        let c = CString::new(self.path.as_os_str().as_bytes())
+            .map_err(|_| CrageError::new(0, "cgroup path contains NUL"))?;
+        // SAFETY: `c` is a valid NUL-terminated path.
+        let fd = unsafe { sys::open(c.as_ptr(), O_PATH | sys::O_DIRECTORY | sys::O_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(CrageError::new(
+                sys::errno(),
+                format!("open cgroup dirfd `{}`", self.path.display()),
+            ));
+        }
+        Ok(fd)
+    }
+
     /// Move `pid` into this cgroup (`cgroup.procs`).
     pub fn enter(&self, pid: i32) -> Result<()> {
         write_file(&self.path.join("cgroup.procs"), &format!("{pid}\n"))
@@ -134,7 +160,7 @@ impl Cgroup {
 
     /// Kill all processes (best effort) and remove the cgroup directory.
     pub fn destroy(&self) -> Result<()> {
-        // `cgroup.kill` asks the kernel to kill the whole subtree.
+        // `cgroup.kill` asks the kernel to kill every process in the subtree.
         let _ = std::fs::write(self.path.join("cgroup.kill"), "1");
         if let Ok(pids) = self.processes() {
             for pid in pids {
@@ -144,14 +170,53 @@ impl Cgroup {
                 }
             }
         }
-        match std::fs::remove_dir(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(CrageError::new(
-                e.raw_os_error().unwrap_or(0),
-                format!("remove cgroup `{}`", self.path.display()),
-            )),
+
+        // Removing a still-populated cgroup fails `EBUSY`. Wait for the kernel
+        // to reap the members using `cgroup.events` (event-driven via `poll`, no
+        // sleeps), bounded in time; then remove the directory. Only this exact
+        // directory is removed — never a recursive tree or an external cgroup.
+        let events = self.path.join("cgroup.events");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    let errno = e.raw_os_error().unwrap_or(0);
+                    let populated = errno == EBUSY || errno == ENOTEMPTY;
+                    if !populated || std::time::Instant::now() >= deadline {
+                        return Err(CrageError::new(
+                            errno,
+                            format!("remove cgroup `{}`", self.path.display()),
+                        ));
+                    }
+                    wait_event(&events, 50);
+                }
+            }
         }
+    }
+}
+
+/// Block until `path` (a `cgroup.events` file) changes or `timeout_ms` elapses.
+/// Event-driven (`poll`), used to await cgroup emptiness without sleeping.
+fn wait_event(path: &Path, timeout_ms: i32) {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path.
+    let fd = unsafe { sys::open(c.as_ptr(), 0, 0) };
+    if fd < 0 {
+        return;
+    }
+    let mut pfd = sys::PollFd {
+        fd,
+        events: sys::POLLPRI,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid single-element pollfd array.
+    unsafe {
+        sys::poll(&mut pfd, 1, timeout_ms);
+        sys::close(fd);
     }
 }
 
