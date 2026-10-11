@@ -573,14 +573,28 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         unsafe { sys::geteuid() },
     )?;
 
-    // `clone3(CLONE_INTO_CGROUP)` direct placement is an EXPERIMENTAL opt-in
-    // path (`CRAGE_EXPERIMENTAL_CINTO=1`). It is not enabled by default: a full
-    // benchmark run reproduced an intermittent `write /proc/<pid>/setgroups:
-    // EPERM` with it (T028 regression, `tasks/REGRESSIONS.md`). Until the root
-    // cause is understood and re-verified under mixed workloads, the default is
-    // the previously-verified post-clone `cgroup.procs` move.
-    let use_cinto = std::env::var_os("CRAGE_EXPERIMENTAL_CINTO").is_some()
-        && std::env::var_os("CRAGE_NO_CINTO").is_none();
+    // Prefer `clone3(CLONE_INTO_CGROUP)` direct placement when the detected
+    // cgroup-v2 state permits it: the cgroup must be creatable and its `O_PATH`
+    // dirfd openable from the invoking context (delegation). The support probe
+    // is behavioral — no distro or kernel-version checks:
+    //   - cgroup create failure follows the existing ignore policy (rootless
+    //     without `cgroupsPath`) or fails closed;
+    //   - a missing dirfd falls back to the post-clone `cgroup.procs` move;
+    //   - a `clone3`/`CLONE_INTO_CGROUP` error falls back to `clone(2)` and the
+    //     post-clone move (`clone_process`); the fallback only *retries* on the
+    //     migration path — it does not repair post-clone mapping/placement
+    //     failures.
+    // Historical context: a full benchmark once reproduced an intermittent
+    // `write /proc/<pid>/setgroups: EPERM` with direct placement
+    // (`tasks/REGRESSIONS.md` R005/R007). The exact trigger remains
+    // unidentified; the heavily polluted cgroup subtree observed then is fixed
+    // (R006) and the condition has not reproduced since under the mixed-runtime
+    // benchmark or concurrent stress. T028 stays DIAGNOSED for this residual
+    // risk.
+    //
+    // `CRAGE_NO_CINTO=1` disables direct placement (diagnostics / operational
+    // rollback); direct placement is otherwise preferred.
+    let use_cinto = std::env::var_os("CRAGE_NO_CINTO").is_none();
 
     // Direct placement needs the cgroup dirfd before `clone`; the default path
     // creates the cgroup after `clone` (`setup_cgroup`), its T027 ordering.
