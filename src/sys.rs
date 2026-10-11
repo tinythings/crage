@@ -206,6 +206,8 @@ pub const EPERM: i32 = 1;
 pub const EINVAL: i32 = 22;
 /// `ENOSYS`.
 pub const ENOSYS: i32 = 38;
+/// `EPIPE`.
+pub const EPIPE: i32 = 32;
 
 /// `struct pollfd`.
 #[repr(C)]
@@ -364,6 +366,10 @@ pub const O_DIRECTORY: i32 = 0o200000;
 pub const SOCK_STREAM: i32 = 1;
 /// `F_SETFL`.
 pub const F_SETFL: i32 = 4;
+/// `F_SETFD`.
+pub const F_SETFD: i32 = 2;
+/// `FD_CLOEXEC`.
+pub const FD_CLOEXEC: i32 = 1;
 
 /// `TIOCSCTTY` — set the controlling terminal.
 pub const TIOCSCTTY: u64 = 0x540E;
