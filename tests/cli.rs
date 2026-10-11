@@ -968,7 +968,11 @@ fn exec_on_created_exits_255() {
 
 #[test]
 fn exec_in_running_container() {
-    let Some(b) = busybox_bundle("execrun", &["/busybox", "sleep", "30"]) else {
+    let Some(b) = busybox_bundle_ns(
+        "execrun",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
         return;
     };
     let root = b.run.to_str().unwrap();
@@ -979,14 +983,66 @@ fn exec_in_running_container() {
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
     let out = run(&["--root", root, "exec", "er1", "/busybox", "echo", "hi"]);
-    // As non-root the join fails (EPERM) -> 255; with privileges it would be 0.
+    // The bundle declares user/mount/pid/uts/ipc namespaces (no net/cgroup), so
+    // exec must join exactly those and succeed unprivileged.
+    assert_eq!(out.status.code(), Some(0), "exec: {:?}", out);
     assert!(
-        out.status.code() == Some(0) || out.status.code() == Some(255),
-        "unexpected exec exit: {:?}",
+        String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "exec output: {:?}",
         out
     );
     let _ = run(&["--root", root, "kill", "er1"]);
     let _ = run(&["--root", root, "delete", "-f", "er1"]);
+}
+
+/// Regression: `exec` must join only the config-declared namespaces. Joining
+/// `/proc/<pid>/ns/net` or `.../cgroup` for a container that did not create
+/// them means joining *host* namespaces, which is EPERM once the container's
+/// user namespace has been joined (T017; benchmark PERF-3 exclusion).
+#[test]
+fn exec_without_net_namespace_succeeds_unprivileged() {
+    let Some(b) = busybox_bundle_ns(
+        "execnonet",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "en1"]).status.code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    // The payload's own exit code must propagate (not the runtime's 255).
+    let out = run(&["--root", root, "exec", "en1", "/busybox", "sh", "-c", "exit 3"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "exec payload exit must propagate: {:?}",
+        out
+    );
+
+    // The payload must run from the container rootfs with the container's
+    // namespaces: `/busybox` exists there and the container has its own UTS
+    // namespace while the host's uts ns differs.
+    let out = run(&["--root", root, "exec", "en1", "/busybox", "echo", "from-container"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "payload must run against the container rootfs: {:?}",
+        out
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("from-container"),
+        "payload produced no output: {:?}",
+        out
+    );
+
+    let _ = run(&["--root", root, "kill", "en1"]);
+    let _ = run(&["--root", root, "delete", "-f", "en1"]);
 }
 
 // ---- Executable isolation (security/CVE-2019-5736.md, T025) ---------------
