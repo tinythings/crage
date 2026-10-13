@@ -746,6 +746,61 @@ fn entry_symlinked_parent_probe() -> i32 {
     0
 }
 
+/// Masked file/directory probes: `/secret` is masked with `/dev/null` (opens,
+/// reads EOF); `/maskdir/secret` is gone (empty tmpfs over the directory).
+fn entry_masked_probe() -> i32 {
+    let fd = raw_open(b"/maskdir/secret\0", 0, 0);
+    if fd >= 0 {
+        // SAFETY: closing the probe fd.
+        unsafe {
+            sys::close(fd);
+        }
+        return 2;
+    }
+    let fd = raw_open(b"/secret\0", 0, 0);
+    if fd < 0 {
+        return 3;
+    }
+    let mut buf = [0u8; 32];
+    // SAFETY: raw read into a valid buffer.
+    let n = unsafe { sys::read(fd, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len()) };
+    // SAFETY: closing the fd we opened.
+    unsafe {
+        sys::close(fd);
+    }
+    if n != 0 {
+        return 4;
+    }
+    0
+}
+
+/// CB-B006: after pivot, `/sys/fs/cgroup` must be a read-only `cgroup2`
+/// mount (`statfs` magic + `ST_RDONLY`). Allocation-free (stack buffer).
+fn entry_cgroup2_mount_probe() -> i32 {
+    let mut buf = [0u8; 128];
+    // SAFETY: `buf` is large enough for `struct statfs` on the target ABIs.
+    let ret = unsafe {
+        sys::statfs(
+            b"/sys/fs/cgroup\0".as_ptr() as *const std::os::raw::c_char,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+        )
+    };
+    if ret < 0 {
+        return 2;
+    }
+    let mut magic = [0u8; 8];
+    magic.copy_from_slice(&buf[0..8]);
+    if i64::from_ne_bytes(magic) != sys::CGROUP2_SUPER_MAGIC {
+        return 3;
+    }
+    let mut fflags = [0u8; 8];
+    fflags.copy_from_slice(&buf[8..16]);
+    if i64::from_ne_bytes(fflags) & 1 == 0 {
+        return 4;
+    }
+    0
+}
+
 fn t_mounts_tmpfs_bind_masked_and_readonly() {
     let base = TempDir::new("mounts");
     let rootfs_dir = base.path().join("rootfs");
@@ -1077,6 +1132,129 @@ fn t_mounts_file_destination_symlinked_parent() {
         rootfs_dir.join("usr/var/log/app.conf").is_file(),
         "file not created through the symlinked parent"
     );
+}
+
+fn t_mounts_masked_file_and_directory() {
+    // MNT-5 / CB-B005 regression: a regular-file masked path (`/proc/kcore`
+    // under K3s) must be masked with `/dev/null`, not a tmpfs, while a
+    // directory masked path keeps the empty tmpfs. A missing masked path is
+    // skipped.
+    let base = TempDir::new("masked");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(rootfs_dir.join("maskdir")).unwrap();
+    std::fs::write(rootfs_dir.join("maskdir/secret"), b"dir-secret").unwrap();
+    std::fs::write(rootfs_dir.join("secret"), b"file-secret").unwrap();
+    let table = mounts::MountTable::new(
+        &[],
+        &[
+            "/maskdir".to_owned(),
+            "/secret".to_owned(),
+            "/missing".to_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_masked_probe,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "masked path probe failed");
+    drop(sync);
+    // Masking must not modify the rootfs sources.
+    assert_eq!(
+        std::fs::read(rootfs_dir.join("secret")).unwrap(),
+        b"file-secret"
+    );
+    assert_eq!(
+        std::fs::read(rootfs_dir.join("maskdir/secret")).unwrap(),
+        b"dir-secret"
+    );
+}
+
+/// CB-B006 kernel verification: on a unified host the K3s workload
+/// `/sys/fs/cgroup` mount (`type: "cgroup"`) must mount as read-only
+/// `cgroup2`. Requires root because a fresh `cgroup2` mount is created in the
+/// initial user namespace; rootless environments skip with a reason.
+fn t_mounts_cgroup2_mount_on_unified_host() {
+    if !matches!(
+        crage::spec::detect_cgroup_mode(),
+        Ok(crage::spec::CgroupMode::Unified)
+    ) {
+        eprintln!("skip cgroup2 mount test: host cgroup mode is not unified");
+        return;
+    }
+    // SAFETY: `geteuid` is always safe.
+    if unsafe { sys::geteuid() } != 0 {
+        eprintln!(
+            "skip cgroup2 mount test: requires root (uid 0); cgroup2 is mounted \
+             in the initial user namespace"
+        );
+        return;
+    }
+    let base = TempDir::new("k3s-cgroup");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(rootfs_dir.join("sys/fs/cgroup")).unwrap();
+    let mount_list = [Mount {
+        destination: "/sys/fs/cgroup".to_owned(),
+        typ: Some("cgroup".to_owned()),
+        source: Some("cgroup".to_owned()),
+        options: ["nosuid", "noexec", "nodev", "relatime", "ro"]
+            .map(str::to_owned)
+            .to_vec(),
+    }];
+    let table = mounts::MountTable::new(&mount_list, &[], &[]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    // A mount namespace only (no user namespace): the mount happens in the
+    // initial user namespace, as in the K3s rootful workload case.
+    let ns = [Namespace {
+        typ: "mount".to_owned(),
+        path: None,
+    }];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_cgroup2_mount_probe,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "cgroup2 mount probe failed");
+    drop(sync);
 }
 
 fn t_mounts_destination_escape_is_rejected() {
@@ -2452,6 +2630,8 @@ fn main() {
         t_mounts_file_destination_creates_missing_parents,
         t_mounts_file_destination_nested_and_existing,
         t_mounts_file_destination_symlinked_parent,
+        t_mounts_masked_file_and_directory,
+        t_mounts_cgroup2_mount_on_unified_host,
         t_mounts_destination_escape_is_rejected,
         t_mount_failure_is_cleaned_up,
         t_lifecycle_create_state_start_wait_delete,
