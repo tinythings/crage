@@ -380,8 +380,14 @@ pub fn supervise(master: i32, child_pid: i32) -> Result<i32> {
     PUMP_SIGNAL_FD.store(sig_w, Ordering::Relaxed);
     // SAFETY: installing our own handlers; previous dispositions restored below.
     unsafe {
-        sys::signal(sys::SIGCHLD, pump_signal_handler as extern "C" fn(i32) as usize);
-        sys::signal(sys::SIGWINCH, pump_signal_handler as extern "C" fn(i32) as usize);
+        sys::signal(
+            sys::SIGCHLD,
+            pump_signal_handler as extern "C" fn(i32) as usize,
+        );
+        sys::signal(
+            sys::SIGWINCH,
+            pump_signal_handler as extern "C" fn(i32) as usize,
+        );
     }
 
     let status = pump_loop(master, child_pid, sig_r);
