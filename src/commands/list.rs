@@ -71,7 +71,8 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
     } else {
         writeln!(out, "NAME\tPID\tSTATUS\tBUNDLE\tCREATED\tOWNER").map_err(write_err)?;
         for (id, pid, state, bundle, created, owner) in &rows {
-            writeln!(out, "{id}\t{pid}\t{state}\t{bundle}\t{created}\t{owner}").map_err(write_err)?;
+            writeln!(out, "{id}\t{pid}\t{state}\t{bundle}\t{created}\t{owner}")
+                .map_err(write_err)?;
         }
     }
     Ok(0)
