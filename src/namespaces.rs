@@ -348,11 +348,7 @@ mod tests {
 
     #[test]
     fn join_pid_with_userns_creates_joins_immediately_and_delays_userns() {
-        let plan = plan(
-            &[ns("user", None), ns("pid", Some("/proc/1/ns/pid"))],
-            0,
-        )
-        .unwrap();
+        let plan = plan(&[ns("user", None), ns("pid", Some("/proc/1/ns/pid"))], 0).unwrap();
         assert!(plan.delayed_userns_create);
         assert!(plan.join_pidns);
         assert_eq!(plan.idx_pidns_to_join_immediately, Some(0));
@@ -363,11 +359,7 @@ mod tests {
 
     #[test]
     fn join_time_with_userns_joins_immediately() {
-        let plan = plan(
-            &[ns("user", None), ns("time", Some("/proc/1/ns/time"))],
-            0,
-        )
-        .unwrap();
+        let plan = plan(&[ns("user", None), ns("time", Some("/proc/1/ns/time"))], 0).unwrap();
         assert_eq!(plan.idx_timens_to_join_immediately, Some(0));
         assert!(!plan.must_fork);
         assert_eq!(plan.namespaces_to_unshare, CLONE_NEWUSER);
@@ -375,11 +367,7 @@ mod tests {
 
     #[test]
     fn join_ipc_with_userns_sets_join_ipcns() {
-        let plan = plan(
-            &[ns("user", None), ns("ipc", Some("/proc/1/ns/ipc"))],
-            0,
-        )
-        .unwrap();
+        let plan = plan(&[ns("user", None), ns("ipc", Some("/proc/1/ns/ipc"))], 0).unwrap();
         assert!(plan.join_ipcns);
     }
 
