@@ -696,6 +696,56 @@ fn entry_ro_rootfs_submount() -> i32 {
     0
 }
 
+/// K3s-style file bind: read `/etc/resolv.conf` and write through the bind.
+fn entry_file_bind_probe() -> i32 {
+    let mut buf = [0u8; 64];
+    let n = read_all(b"/etc/resolv.conf\0", &mut buf);
+    if &buf[..n] != b"nameserver 1.1.1.1\n" {
+        return 2;
+    }
+    const O_WRONLY: i32 = 1;
+    const O_TRUNC: i32 = 0o1000;
+    let fd = raw_open(b"/etc/resolv.conf\0", O_WRONLY | O_TRUNC, 0);
+    if fd < 0 {
+        return 3;
+    }
+    let msg = b"container-wrote\n";
+    // SAFETY: raw write from a static buffer.
+    let w = unsafe { sys::write(fd, msg.as_ptr() as *const core::ffi::c_void, msg.len()) };
+    // SAFETY: closing the fd we opened.
+    unsafe {
+        sys::close(fd);
+    }
+    if w != msg.len() as isize {
+        return 4;
+    }
+    0
+}
+
+/// Read the nested and the pre-existing file destinations.
+fn entry_file_destinations_probe() -> i32 {
+    let mut buf = [0u8; 64];
+    let n = read_all(b"/a/b/c/d.conf\0", &mut buf);
+    if &buf[..n] != b"nested" {
+        return 2;
+    }
+    let n = read_all(b"/etc/resolv.conf\0", &mut buf);
+    if &buf[..n] != b"existing" {
+        return 3;
+    }
+    0
+}
+
+/// Read a file bind created behind a relative symlinked parent.
+fn entry_symlinked_parent_probe() -> i32 {
+    let mut buf = [0u8; 64];
+    let n = read_all(b"/var/log/app.conf\0", &mut buf);
+    if &buf[..n] != b"symlinked" {
+        return 2;
+    }
+    0
+}
+
 fn t_mounts_tmpfs_bind_masked_and_readonly() {
     let base = TempDir::new("mounts");
     let rootfs_dir = base.path().join("rootfs");
@@ -854,6 +904,203 @@ fn t_rootfs_readonly_keeps_submount_writable() {
         "read-only rootfs/submount probe failed"
     );
     drop(sync);
+}
+
+fn t_mounts_file_destination_creates_missing_parents() {
+    // K3s pause regression: the rootfs has `/pause` but no `/etc`; the runtime
+    // must create `/etc/resolv.conf` before binding.
+    let base = TempDir::new("file-dest");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    std::fs::write(rootfs_dir.join("pause"), b"pause").unwrap();
+    let resolv = base.path().join("resolv.conf");
+    std::fs::write(&resolv, b"nameserver 1.1.1.1\n").unwrap();
+    let mount_list = [Mount {
+        destination: "/etc/resolv.conf".to_owned(),
+        typ: None,
+        source: Some(resolv.to_str().unwrap().to_owned()),
+        options: vec!["bind".to_owned()],
+    }];
+    let table = mounts::MountTable::new(&mount_list, &[], &[]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_file_bind_probe,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "file bind probe failed");
+    drop(sync);
+    // The destination file was created inside the rootfs...
+    assert!(
+        rootfs_dir.join("etc/resolv.conf").is_file(),
+        "destination file was not created"
+    );
+    // ...and the write went through to the bound host source.
+    assert_eq!(std::fs::read(&resolv).unwrap(), b"container-wrote\n");
+}
+
+fn t_mounts_file_destination_nested_and_existing() {
+    let base = TempDir::new("file-dest2");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(rootfs_dir.join("etc")).unwrap();
+    std::fs::write(rootfs_dir.join("etc/resolv.conf"), b"old").unwrap();
+    let nested = base.path().join("nested.conf");
+    std::fs::write(&nested, b"nested").unwrap();
+    let existing = base.path().join("existing.conf");
+    std::fs::write(&existing, b"existing").unwrap();
+    let mount_list = [
+        Mount {
+            destination: "/a/b/c/d.conf".to_owned(),
+            typ: None,
+            source: Some(nested.to_str().unwrap().to_owned()),
+            options: vec!["bind".to_owned()],
+        },
+        Mount {
+            destination: "/etc/resolv.conf".to_owned(),
+            typ: None,
+            source: Some(existing.to_str().unwrap().to_owned()),
+            options: vec!["bind".to_owned()],
+        },
+    ];
+    let table = mounts::MountTable::new(&mount_list, &[], &[]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_file_destinations_probe,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "file destination probe failed");
+    drop(sync);
+    assert!(
+        rootfs_dir.join("a/b/c/d.conf").is_file(),
+        "nested file missing"
+    );
+    assert!(
+        rootfs_dir.join("etc/resolv.conf").is_file(),
+        "pre-existing destination removed"
+    );
+}
+
+fn t_mounts_file_destination_symlinked_parent() {
+    let base = TempDir::new("file-dest-link");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(rootfs_dir.join("usr/var")).unwrap();
+    std::os::unix::fs::symlink("usr/var", rootfs_dir.join("var")).unwrap();
+    let src = base.path().join("app.conf");
+    std::fs::write(&src, b"symlinked").unwrap();
+    let mount_list = [Mount {
+        destination: "/var/log/app.conf".to_owned(),
+        typ: None,
+        source: Some(src.to_str().unwrap().to_owned()),
+        options: vec!["bind".to_owned()],
+    }];
+    let table = mounts::MountTable::new(&mount_list, &[], &[]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_symlinked_parent_probe,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "symlinked parent probe failed");
+    drop(sync);
+    // Created through the relative symlink, still inside the rootfs.
+    assert!(
+        rootfs_dir.join("usr/var/log/app.conf").is_file(),
+        "file not created through the symlinked parent"
+    );
+}
+
+fn t_mounts_destination_escape_is_rejected() {
+    let make = |destination: &str| {
+        let mount_list = [Mount {
+            destination: destination.to_owned(),
+            typ: None,
+            source: Some("/tmp/nonexistent".to_owned()),
+            options: vec!["bind".to_owned()],
+        }];
+        mounts::MountTable::new(&mount_list, &[], &[])
+    };
+    assert!(make("/../escape").is_err(), "`..` destination accepted");
+    assert!(
+        make("/a/../../escape").is_err(),
+        "nested `..` destination accepted"
+    );
+    assert!(
+        make("relative/path").is_err(),
+        "relative destination accepted"
+    );
+    // Masked and read-only paths share the same confinement rule.
+    assert!(mounts::MountTable::new(&[], &["/../masked".to_owned()], &[]).is_err());
+    assert!(mounts::MountTable::new(&[], &[], &["/a/../../ro".to_owned()]).is_err());
 }
 
 fn t_mount_failure_is_cleaned_up() {
@@ -2202,6 +2449,10 @@ fn main() {
         t_mounts_tmpfs_bind_masked_and_readonly,
         t_mounts_readonly_bind_keeps_source_writable,
         t_rootfs_readonly_keeps_submount_writable,
+        t_mounts_file_destination_creates_missing_parents,
+        t_mounts_file_destination_nested_and_existing,
+        t_mounts_file_destination_symlinked_parent,
+        t_mounts_destination_escape_is_rejected,
         t_mount_failure_is_cleaned_up,
         t_lifecycle_create_state_start_wait_delete,
         t_run_returns_payload_exit_code,
