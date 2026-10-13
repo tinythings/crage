@@ -1080,11 +1080,25 @@ pub fn exec(
         (fds[0], fds[1])
     };
 
+    // Foreground exec supervises/reaps the payload. Detached exec must leave
+    // the payload to the calling shim's child subreaper so its wait monitor can
+    // observe the host-visible PID published below.
+    if !ctx.detach {
+        crate::signals::set_subreaper();
+    }
+
     // SAFETY: single-threaded caller.
     let pid = unsafe { sys::fork() };
     if pid < 0 {
         unsafe {
-            for fd in [err_read, err_write, ready_read, ready_write, pid_read, pid_write] {
+            for fd in [
+                err_read,
+                err_write,
+                ready_read,
+                ready_write,
+                pid_read,
+                pid_write,
+            ] {
                 sys::close(fd);
             }
         }
@@ -1153,21 +1167,9 @@ pub fn exec(
                 sys::close(pid_write);
                 sys::close(err_write);
             }
-            let mut s = 0i32;
-            loop {
-                // SAFETY: waiting on our own child.
-                let r = unsafe { sys::waitpid(inner, &mut s, 0) };
-                if r == inner {
-                    break;
-                }
-                if r < 0 && sys::errno() == sys::EINTR {
-                    continue;
-                }
-                break;
-            }
-            let code = crate::signals::exit_code(s);
-            // SAFETY: exit the intermediate with the payload's code.
-            unsafe { sys::_exit(code) }
+            // SAFETY: the runtime parent is a subreaper and directly waits for
+            // `inner` after this namespace-joining helper exits.
+            unsafe { sys::_exit(0) }
         }
         // Grandchild: apply the exec process's security context, signal
         // pre-exec readiness, then run the command. Every failure is reported
@@ -1242,12 +1244,12 @@ pub fn exec(
         _ => None,
     };
 
-    // Reap the intermediate (it exits after the payload, after a failed setup,
-    // or after the aborted payload was killed).
-    let mut status = 0i32;
+    // Reap the namespace-joining intermediate first. Its exit reparents the
+    // payload to this subreaper, making the runtime the direct supervisor.
+    let mut intermediate_status = 0i32;
     loop {
         // SAFETY: waiting on our own child (the intermediate).
-        let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+        let r = unsafe { sys::waitpid(pid, &mut intermediate_status, 0) };
         if r == pid {
             break;
         }
@@ -1256,6 +1258,39 @@ pub fn exec(
         }
         return Err(CrageError::new(sys::errno(), "waitpid"));
     }
+
+    // Reap the payload (or the setup-failing grandchild) after reparenting.
+    // This is also the point at which the exec session's stdio writers are
+    // definitively gone.
+    let mut payload_status = 0i32;
+    let waited_payload = if ctx.detach {
+        None
+    } else if let Some(payload_pid) = payload {
+        loop {
+            // SAFETY: `payload_pid` was reparented to this subreaper.
+            let r = unsafe { sys::waitpid(payload_pid, &mut payload_status, 0) };
+            if r == payload_pid {
+                break Some(true);
+            }
+            if r < 0 && sys::errno() == sys::EINTR {
+                continue;
+            }
+            break Some(false);
+        }
+    } else {
+        loop {
+            // SAFETY: setup failure closes the error pipe only as the
+            // reparented grandchild exits.
+            let r = unsafe { sys::waitpid(-1, &mut payload_status, 0) };
+            if r > 0 {
+                break Some(true);
+            }
+            if r < 0 && sys::errno() == sys::EINTR {
+                continue;
+            }
+            break Some(false);
+        }
+    };
 
     if let Some((errno, what, ns_flag)) = failure {
         let stage = if ns_flag != 0 { "join" } else { "setup" };
@@ -1273,7 +1308,16 @@ pub fn exec(
             "exec child exited before completing setup",
         ));
     }
-    Ok(sys::wexitstatus(status))
+    if ctx.detach {
+        // The PID file is published only after the execve success gate, and the
+        // intermediate has been reaped. The payload is now adopted by the
+        // external child subreaper; do not consume its exit notification.
+        return Ok(0);
+    }
+    if waited_payload != Some(true) {
+        return Err(CrageError::new(sys::errno(), "waitpid payload"));
+    }
+    Ok(crate::signals::exit_code(payload_status))
 }
 
 /// Map an OCI namespace `type` to its `CLONE_*` flag; 0 when unknown.
