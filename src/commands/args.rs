@@ -50,7 +50,10 @@ const RUN_OPTS: &[OptDef] = &[
     opt("keep", None, false),
 ];
 
-const DELETE_OPTS: &[OptDef] = &[opt("force", Some('f'), false), opt("regex", Some('r'), false)];
+const DELETE_OPTS: &[OptDef] = &[
+    opt("force", Some('f'), false),
+    opt("regex", Some('r'), false),
+];
 
 const KILL_OPTS: &[OptDef] = &[opt("all", Some('a'), false), opt("regex", Some('r'), false)];
 
@@ -71,7 +74,10 @@ const EXEC_OPTS: &[OptDef] = &[
     opt("apparmor", None, true),
 ];
 
-const LIST_OPTS: &[OptDef] = &[opt("quiet", Some('q'), false), opt("format", Some('f'), true)];
+const LIST_OPTS: &[OptDef] = &[
+    opt("quiet", Some('q'), false),
+    opt("format", Some('f'), true),
+];
 
 const PS_OPTS: &[OptDef] = &[opt("format", Some('f'), true)];
 
@@ -220,11 +226,19 @@ impl Command {
     /// Positional argument bounds (`crun_assert_n_args` equivalent).
     pub fn arity(self) -> Arity {
         match self {
-            Command::Create | Command::Run | Command::Start | Command::State | Command::Delete
-            | Command::Ps | Command::Update | Command::Mounts => Arity::exactly(1),
+            Command::Create
+            | Command::Run
+            | Command::Start
+            | Command::State
+            | Command::Delete
+            | Command::Ps
+            | Command::Update
+            | Command::Mounts => Arity::exactly(1),
             Command::Kill | Command::Pause | Command::Resume => Arity::range(1, 2),
             Command::Exec => Arity::range(2, usize::MAX),
-            Command::List | Command::Spec | Command::Features | Command::Version => Arity::exactly(0),
+            Command::List | Command::Spec | Command::Features | Command::Version => {
+                Arity::exactly(0)
+            }
         }
     }
 
@@ -558,7 +572,10 @@ mod tests {
     fn flag_options_reject_values() {
         let cmd = Command::Create;
         let err = scan(&osv(&["--no-pivot=yes"]), cmd.options()).unwrap_err();
-        assert!(err.to_string().contains("does not take an argument"), "{err}");
+        assert!(
+            err.to_string().contains("does not take an argument"),
+            "{err}"
+        );
     }
 
     #[test]
