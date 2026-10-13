@@ -415,7 +415,14 @@ fn run_terminal_provides_a_tty() {
     // drains output on exit, and does not translate NL to CRLF.
     let Some(b) = busybox_bundle_term(
         "tty1",
-        &["/busybox", "sh", "-c", "echo hello; tty; echo done"],
+        &[
+            "/busybox",
+            "sh",
+            "-c",
+            // `tty(1)` resolves the name via /proc; this bundle mounts no
+            // /proc, so probe isatty(2) on the fds directly instead.
+            "echo hello; [ -t 0 ] && echo stdio_is_a_tty; echo done",
+        ],
         r#"[{"type":"user"},{"type":"mount"}]"#,
     ) else {
         return;
@@ -433,7 +440,7 @@ fn run_terminal_provides_a_tty() {
     assert!(stdout.contains("hello"), "stdout: {stdout:?}");
     assert!(stdout.contains("done"), "stdout not drained: {stdout:?}");
     assert!(
-        stdout.contains("/dev/pts/"),
+        stdout.contains("stdio_is_a_tty"),
         "container stdio is not a tty: {stdout:?}"
     );
     assert!(
@@ -448,7 +455,7 @@ fn run_terminal_forwards_stdin() {
     use std::process::Stdio;
     let Some(b) = busybox_bundle_term(
         "tty2",
-        &["/busybox", "sh", "-c", "cat; echo done"],
+        &["/busybox", "sh", "-c", "/busybox cat; echo done"],
         r#"[{"type":"user"},{"type":"mount"}]"#,
     ) else {
         return;

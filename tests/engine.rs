@@ -615,6 +615,45 @@ fn entry_mounts() -> i32 {
     0
 }
 
+/// Read `/bind` (must be `hello`) and fail to open it for writing.
+fn entry_readonly_bind_probe() -> i32 {
+    let mut buf = [0u8; 64];
+    let n = read_all(b"/bind\0", &mut buf);
+    if &buf[..n] != b"hello" {
+        return 2;
+    }
+    let fd = open_rw(b"/bind\0");
+    if fd >= 0 {
+        // SAFETY: closing the fd we opened.
+        unsafe {
+            sys::close(fd);
+        }
+        return 3;
+    }
+    0
+}
+
+/// Rootfs must be read-only while a writable submount stays writable.
+fn entry_ro_rootfs_submount() -> i32 {
+    let root = open_rw(b"/crage-ro-new\0");
+    if root >= 0 {
+        // SAFETY: closing the fd we opened.
+        unsafe {
+            sys::close(root);
+        }
+        return 2;
+    }
+    let mnt = open_rw(b"/mnt/crage-rw\0");
+    if mnt < 0 {
+        return 3;
+    }
+    // SAFETY: closing the fd we opened.
+    unsafe {
+        sys::close(mnt);
+    }
+    0
+}
+
 fn t_mounts_tmpfs_bind_masked_and_readonly() {
     let base = TempDir::new("mounts");
     let rootfs_dir = base.path().join("rootfs");
@@ -665,6 +704,109 @@ fn t_mounts_tmpfs_bind_masked_and_readonly() {
     let r = unsafe { sys::waitpid(pid, &mut status, 0) };
     assert_eq!(r, pid);
     assert_eq!(sys::wexitstatus(status), 0, "mounts check failed");
+    drop(sync);
+}
+
+fn t_mounts_readonly_bind_keeps_source_writable() {
+    let base = TempDir::new("robind");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(&rootfs_dir).unwrap();
+    let hello = base.path().join("hello.txt");
+    std::fs::write(&hello, b"hello").unwrap();
+    let mount_list = [Mount {
+        destination: "/bind".to_owned(),
+        typ: None,
+        source: Some(hello.to_str().unwrap().to_owned()),
+        options: vec!["bind".to_owned(), "ro".to_owned()],
+    }];
+    let table = mounts::MountTable::new(&mount_list, &[], &[]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, false, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_readonly_bind_probe,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(sys::wexitstatus(status), 0, "read-only bind probe failed");
+    drop(sync);
+    // The read-only remount must not change the source mount: the host file
+    // is still writable with the same content.
+    std::fs::write(&hello, b"rewritten").expect("source mount kept writable");
+    assert_eq!(std::fs::read(&hello).unwrap(), b"rewritten");
+}
+
+fn t_rootfs_readonly_keeps_submount_writable() {
+    let base = TempDir::new("ro-submount");
+    let rootfs_dir = base.path().join("rootfs");
+    std::fs::create_dir_all(rootfs_dir.join("mnt")).unwrap();
+    std::fs::write(rootfs_dir.join("crage-ro-marker"), b"x").unwrap();
+    let mount_list = [Mount {
+        destination: "/mnt".to_owned(),
+        typ: Some("tmpfs".to_owned()),
+        source: Some("tmpfs".to_owned()),
+        options: vec![
+            "nosuid".to_owned(),
+            "nodev".to_owned(),
+            "mode=755".to_owned(),
+        ],
+    }];
+    let table = mounts::MountTable::new(&mount_list, &[], &[]).unwrap();
+    let rootfs_setup = rootfs::RootfsSetup::new(&rootfs_dir, true, None, false).unwrap();
+    let setup = ContainerSetup {
+        rootfs: Some(rootfs_setup),
+        mounts: Some(table),
+        ..ContainerSetup::default()
+    };
+    let ns = [
+        Namespace {
+            typ: "user".to_owned(),
+            path: None,
+        },
+        Namespace {
+            typ: "mount".to_owned(),
+            path: None,
+        },
+    ];
+    let plan = namespaces::plan(&ns, 0).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_ro_rootfs_submount,
+    )
+    .unwrap();
+    let mut status = 0i32;
+    // SAFETY: `status` is a valid out pointer.
+    let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+    assert_eq!(r, pid);
+    assert_eq!(
+        sys::wexitstatus(status),
+        0,
+        "read-only rootfs/submount probe failed"
+    );
     drop(sync);
 }
 
@@ -1138,6 +1280,381 @@ fn t_seccomp_errno_ret_respected() {
     );
 }
 
+fn t_seccomp_arg_filters() {
+    use crage::config::{Seccomp, SeccompArg, SeccompSyscall};
+    const EACCES: i32 = 13;
+    const ESRCH: i32 = 3;
+    // SEC-3: enforce argument comparisons on a live kernel. Kill probes use
+    // signal 0 and pids above `pid_max`, so an *unfiltered* probe returns
+    // `ESRCH` and a *filtered* one returns the configured `EACCES`.
+    let sc = |op: &str, value: u64, value_two: u64| SeccompSyscall {
+        names: vec!["kill".to_owned()],
+        action: "SCMP_ACT_ERRNO".to_owned(),
+        errno: Some(EACCES as u32),
+        args: vec![SeccompArg {
+            index: 0,
+            value,
+            value_two,
+            op: op.to_owned(),
+        }],
+    };
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        syscalls: vec![
+            // EQ: pid 0x1234567 only.
+            sc("SCMP_CMP_EQ", 0x1234567, 0),
+            // MASKED_EQ: `value` is the mask, `valueTwo` the datum.
+            sc("SCMP_CMP_MASKED_EQ", 0x7f00_0000, 0x2300_0000),
+        ],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, crage::seccomp::flags_from_spec(&[]).unwrap()).is_err() {
+            // SAFETY: child exits.
+            unsafe { sys::_exit(101) }
+        }
+        // SAFETY: raw kill with signal 0 never delivers a signal.
+        let probe = |p: i32| -> i32 { unsafe { sys::kill(p, 0) } };
+        // EQ match -> EACCES.
+        let r = probe(0x1234567);
+        if !(r == -1 && sys::errno() == EACCES) {
+            unsafe { sys::_exit(1) }
+        }
+        // EQ mismatch -> the syscall runs -> ESRCH.
+        let r = probe(0x1234568);
+        if !(r == -1 && sys::errno() == ESRCH) {
+            unsafe { sys::_exit(2) }
+        }
+        // MASKED_EQ match (0x23456789 & 0x7f000000 == 0x23000000) -> EACCES.
+        let r = probe(0x2345_6789);
+        if !(r == -1 && sys::errno() == EACCES) {
+            unsafe { sys::_exit(3) }
+        }
+        // MASKED_EQ mismatch -> the syscall runs -> ESRCH.
+        let r = probe(0x2445_6789);
+        if !(r == -1 && sys::errno() == ESRCH) {
+            unsafe { sys::_exit(4) }
+        }
+        // SAFETY: child exits.
+        unsafe { sys::_exit(0) }
+    }
+    let mut st = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut st, 0);
+    }
+    assert_eq!(
+        sys::wexitstatus(st),
+        0,
+        "seccomp argument filters were not enforced (exit code = which probe failed)"
+    );
+}
+
+fn t_seccomp_ne_filter_is_enforced() {
+    use crage::config::{Seccomp, SeccompArg, SeccompSyscall};
+    const EACCES: i32 = 13;
+    const ESRCH: i32 = 3;
+    // This is a live-kernel regression for BPF_JA encoding.  The matching
+    // value must execute (and fail with ESRCH for the nonexistent pid), while
+    // every nonmatching value must receive the configured seccomp errno.
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        syscalls: vec![SeccompSyscall {
+            names: vec!["kill".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(EACCES as u32),
+            args: vec![SeccompArg {
+                index: 0,
+                value: 0x1234_567,
+                value_two: 0,
+                op: "SCMP_CMP_NE".to_owned(),
+            }],
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, crage::seccomp::flags_from_spec(&[]).unwrap()).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        // SAFETY: signal 0 never sends a signal; both pids are intentionally
+        // outside the normal pid range and should otherwise report ESRCH.
+        let r = unsafe { sys::kill(0x1234_567, 0) };
+        if !(r == -1 && sys::errno() == ESRCH) {
+            unsafe { sys::_exit(1) }
+        }
+        let r = unsafe { sys::kill(0x1234_568, 0) };
+        unsafe {
+            sys::_exit(if r == -1 && sys::errno() == EACCES { 0 } else { 2 })
+        }
+    }
+    let mut st = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut st, 0);
+    }
+    assert_eq!(
+        sys::wexitstatus(st),
+        0,
+        "SCMP_CMP_NE was not enforced by the live kernel"
+    );
+}
+
+fn t_seccomp_blocks_previously_unmapped_syscall() {
+    use crage::config::{Seccomp, SeccompSyscall};
+    const EACCES: i32 = 13;
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        syscalls: vec![SeccompSyscall {
+            names: vec!["openat2".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(EACCES as u32),
+            ..SeccompSyscall::default()
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, crage::seccomp::flags_from_spec(&[]).unwrap()).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        // An unfiltered openat2 with a null pathname would reach the kernel and
+        // fail with EFAULT.  EACCES proves the generated filter matched first.
+        let r = unsafe {
+            sys::syscall(
+                sys::SYS_OPENAT2,
+                sys::AT_FDCWD as i64,
+                0i64,
+                0i64,
+                0i64,
+            )
+        };
+        unsafe {
+            sys::_exit(if r == -1 && sys::errno() == EACCES { 0 } else { 1 })
+        }
+    }
+    let mut st = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut st, 0);
+    }
+    assert_eq!(
+        sys::wexitstatus(st),
+        0,
+        "known syscall openat2 was not blocked by its deny rule"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn t_seccomp_x32_is_killed_unless_selected() {
+    use crage::config::{Seccomp, SeccompSyscall};
+    const EACCES: i32 = 13;
+    const X32_GETPID: i64 = 0x4000_0000 | 39;
+
+    // x32 reports the same audit architecture as x86_64. A profile which does
+    // not select SCMP_ARCH_X32 must therefore inspect nr's x32 marker and kill
+    // it instead of accidentally returning the native default ALLOW.
+    let unselected = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&unselected, false).unwrap();
+    let flags = crage::seccomp::flags_from_spec(&[]).unwrap();
+    let pid = unsafe { sys::fork() };
+    assert!(pid >= 0, "fork x32-unselected probe");
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, flags).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        // The filter runs before kernel x32 ABI dispatch, so this is observable
+        // even on a host without userspace x32 support.
+        unsafe {
+            sys::syscall(X32_GETPID);
+            sys::_exit(1)
+        }
+    }
+    let mut status = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut status, 0);
+    }
+    assert!(
+        !sys::wifexited(status) && sys::wtermsig(status) == sys::SIGSYS,
+        "unselected x32 syscall bypassed the filter (status={status})"
+    );
+
+    let selected = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        architectures: vec!["SCMP_ARCH_X32".to_owned()],
+        syscalls: vec![SeccompSyscall {
+            names: vec!["getpid".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(EACCES as u32),
+            ..SeccompSyscall::default()
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&selected, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    assert!(pid >= 0, "fork x32-selected probe");
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, flags).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        let r = unsafe { sys::syscall(X32_GETPID) };
+        unsafe {
+            sys::_exit(if r == -1 && sys::errno() == EACCES { 0 } else { 2 })
+        }
+    }
+    let mut status = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut status, 0);
+    }
+    assert!(
+        sys::wifexited(status) && sys::wexitstatus(status) == 0,
+        "selected x32 syscall did not use its x32 rule block (status={status})"
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn t_seccomp_x32_is_killed_unless_selected() {
+    eprintln!("skip x32 seccomp probe: only applicable to x86_64");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn build_i386_seccomp_probe(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/i386_seccomp_probe.S");
+    let object = dir.join("i386-seccomp-probe.o");
+    let probe = dir.join("i386-seccomp-probe");
+    let assembled = match std::process::Command::new("as")
+        .args(["--32", "-o"])
+        .arg(&object)
+        .arg(&source)
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("skip i386 seccomp probe: cannot run assembler: {error}");
+            return None;
+        }
+    };
+    if !assembled {
+        eprintln!("skip i386 seccomp probe: assembler rejected the fixture");
+        return None;
+    }
+    let linked = match std::process::Command::new("ld")
+        .args(["-m", "elf_i386", "-o"])
+        .arg(&probe)
+        .arg(&object)
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("skip i386 seccomp probe: cannot run linker: {error}");
+            return None;
+        }
+    };
+    if !linked {
+        eprintln!("skip i386 seccomp probe: linker rejected the fixture");
+        return None;
+    }
+    match std::process::Command::new(&probe).status() {
+        Ok(status) if status.code() == Some(2) => Some(probe),
+        Ok(status) => {
+            eprintln!(
+                "skip i386 seccomp probe: host cannot execute the unfiltered i386 fixture (status={status})"
+            );
+            None
+        }
+        Err(error) => {
+            eprintln!("skip i386 seccomp probe: cannot execute fixture: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn t_seccomp_i386_profile_is_enforced() {
+    use crage::config::{Seccomp, SeccompSyscall};
+    use std::os::unix::ffi::OsStrExt;
+
+    let td = TempDir::new("seccomp-i386");
+    let Some(probe) = build_i386_seccomp_probe(td.path()) else {
+        return;
+    };
+    let path = std::ffi::CString::new(probe.as_os_str().as_bytes()).unwrap();
+    let argv = [path.as_ptr(), std::ptr::null()];
+    let flags = crage::seccomp::flags_from_spec(&[]).unwrap();
+
+    // A real i386 binary has AUDIT_ARCH_I386. Without an explicit compat ABI
+    // selection it must be killed, rather than inheriting the native profile's
+    // default ALLOW action.
+    let unselected = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        ..Seccomp::default()
+    };
+    let unselected_prog = crage::seccomp::compile(&unselected, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    assert!(pid >= 0, "fork unselected i386 seccomp probe");
+    if pid == 0 {
+        if crage::seccomp::apply(&unselected_prog, flags).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        unsafe {
+            sys::execve(path.as_ptr(), argv.as_ptr(), std::ptr::null());
+            sys::_exit(102)
+        }
+    }
+    let mut status = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut status, 0);
+    }
+    assert!(
+        !sys::wifexited(status) && sys::wtermsig(status) == sys::SIGSYS,
+        "unselected i386 architecture bypassed the filter (status={status})"
+    );
+
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        architectures: vec!["SCMP_ARCH_X86".to_owned()],
+        syscalls: vec![SeccompSyscall {
+            // The static fixture uses the legacy i386 socketcall selector,
+            // which must be covered by a `socket` rule as libseccomp does.
+            names: vec!["socket".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(13),
+            ..SeccompSyscall::default()
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    assert!(pid >= 0, "fork i386 seccomp probe");
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, flags).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        unsafe {
+            sys::execve(path.as_ptr(), argv.as_ptr(), std::ptr::null());
+            sys::_exit(102)
+        }
+    }
+    let mut status = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut status, 0);
+    }
+    assert!(
+        sys::wifexited(status) && sys::wexitstatus(status) == 0,
+        "i386 socketcall(SYS_SOCKET) was not blocked with EACCES (status={status})"
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn t_seccomp_i386_profile_is_enforced() {
+    eprintln!("skip i386 seccomp probe: only applicable to x86_64");
+}
+
 fn open_host_pty_master() -> i32 {
     // SAFETY: raw open of the host ptmx.
     let fd = unsafe {
@@ -1235,12 +1752,31 @@ fn t_systemd_transient_scope() {
 /// threaded harness) so it cannot disturb the test process.
 fn t_fd_fallback_closes_sparse_high_fds() {
     const F_GETFD: i32 = 1;
+    /// Highest descriptor the probe creates; `dup2` needs a soft limit above it.
+    const HIGH_FD: u64 = 4096;
+    /// Child exit code for "the environment cannot provide the required limit".
+    const ENV_LIMITATION: i32 = 4;
     // SAFETY: single-threaded harness.
     let pid = unsafe { sys::fork() };
     assert!(pid >= 0, "fork");
     if pid == 0 {
         // SAFETY: child path; raw syscalls only.
         unsafe {
+            // The probe needs descriptors up to `HIGH_FD`. A default soft
+            // `RLIMIT_NOFILE` of 1024 would make `dup2` fail with `EBADF` and
+            // turn this into a misleading cleanup failure. Raise the soft
+            // limit to the minimum required value (never above the hard limit)
+            // and report an explicit environment limitation otherwise.
+            let mut rl = sys::RLimit::default();
+            if sys::getrlimit(sys::RLIMIT_NOFILE, &mut rl) != 0 || rl.rlim_max < HIGH_FD + 1 {
+                sys::_exit(ENV_LIMITATION);
+            }
+            if rl.rlim_cur < HIGH_FD + 1 {
+                rl.rlim_cur = HIGH_FD + 1;
+                if sys::setrlimit(sys::RLIMIT_NOFILE, &rl) != 0 {
+                    sys::_exit(ENV_LIMITATION);
+                }
+            }
             let src = sys::open(
                 b"/dev/null\0".as_ptr() as *const std::os::raw::c_char,
                 sys::O_RDONLY,
@@ -1278,6 +1814,13 @@ fn t_fd_fallback_closes_sparse_high_fds() {
         break r;
     };
     assert_eq!(r, pid, "waitpid");
+    if sys::wifexited(status) && sys::wexitstatus(status) == ENV_LIMITATION {
+        panic!(
+            "environment limitation: RLIMIT_NOFILE hard limit is below {} and cannot \
+             provide the sparse high descriptors this test needs",
+            HIGH_FD + 1
+        );
+    }
     assert!(
         sys::wifexited(status) && sys::wexitstatus(status) == 0,
         "fallback fd cleanup failed (status={status})"
@@ -1319,6 +1862,8 @@ fn main() {
         t_userns_single_map_denies_setgroups,
         t_userns_helper_maps_multi_range_and_groups,
         t_mounts_tmpfs_bind_masked_and_readonly,
+        t_mounts_readonly_bind_keeps_source_writable,
+        t_rootfs_readonly_keeps_submount_writable,
         t_mount_failure_is_cleaned_up,
         t_lifecycle_create_state_start_wait_delete,
         t_run_returns_payload_exit_code,
@@ -1330,6 +1875,11 @@ fn main() {
         t_seccomp_blocks_syscall,
         t_seccomp_allow_overrides_default_deny,
         t_seccomp_errno_ret_respected,
+        t_seccomp_arg_filters,
+        t_seccomp_ne_filter_is_enforced,
+        t_seccomp_blocks_previously_unmapped_syscall,
+        t_seccomp_x32_is_killed_unless_selected,
+        t_seccomp_i386_profile_is_enforced,
         t_terminal_winsize_copy,
         t_systemd_transient_scope,
         t_fd_fallback_closes_sparse_high_fds,

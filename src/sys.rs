@@ -251,12 +251,63 @@ pub const SYS_EXECVEAT: i64 = 322;
 pub const SYS_EXECVEAT: i64 = 281;
 /// `SYS_close_range` (x86_64 and aarch64 are both 436).
 pub const SYS_CLOSE_RANGE: i64 = 436;
+/// `SYS_openat2` (x86_64 and aarch64 are both 437).
+pub const SYS_OPENAT2: i64 = 437;
 /// `SYS_getdents64` on x86_64.
 #[cfg(target_arch = "x86_64")]
 pub const SYS_GETDENTS64: i64 = 217;
 /// `SYS_getdents64` on aarch64.
 #[cfg(target_arch = "aarch64")]
 pub const SYS_GETDENTS64: i64 = 61;
+/// `SYS_mount_setattr` (x86_64 and aarch64 are both 442).
+pub const SYS_MOUNT_SETATTR: i64 = 442;
+/// `MOUNT_ATTR_RDONLY` (`mount_setattr(2)`).
+pub const MOUNT_ATTR_RDONLY: u64 = 0x1;
+/// `MOUNT_ATTR_NOSUID`.
+pub const MOUNT_ATTR_NOSUID: u64 = 0x2;
+/// `MOUNT_ATTR_NODEV`.
+pub const MOUNT_ATTR_NODEV: u64 = 0x4;
+/// `MOUNT_ATTR_NOEXEC`.
+pub const MOUNT_ATTR_NOEXEC: u64 = 0x8;
+/// `AT_RECURSIVE` for `mount_setattr(2)`.
+pub const AT_RECURSIVE: u32 = 0x8000;
+/// `AT_FDCWD`.
+pub const AT_FDCWD: i32 = -100;
+
+/// `struct mount_attr` (`mount_setattr(2)`, Linux 5.12+).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MountAttr {
+    /// Attributes to set.
+    pub attr_set: u64,
+    /// Attributes to clear.
+    pub attr_clr: u64,
+    /// Propagation to change to (0 = leave unchanged).
+    pub propagation: u64,
+    /// Idmapped-mount user namespace fd (0 = none).
+    pub userns_fd: u64,
+}
+
+/// `mount_setattr(2)` through the raw `syscall` (no libc symbol dependency).
+pub fn mount_setattr(
+    dirfd: i32,
+    path: *const std::os::raw::c_char,
+    flags: u32,
+    attr: *const MountAttr,
+    size: usize,
+) -> i64 {
+    // SAFETY: scalar arguments plus pointers to caller-owned values.
+    unsafe {
+        syscall(
+            SYS_MOUNT_SETATTR,
+            dirfd as i64,
+            path as i64,
+            flags as i64,
+            attr as i64,
+            size as i64,
+        )
+    }
+}
 /// `CLOSE_RANGE_UNSHARE` (not used; single-threaded after `fork`).
 pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
 /// `CLOSE_RANGE_CLOEXEC` (not used; descriptors are closed, not marked).
@@ -306,6 +357,8 @@ pub const SIGUSR1: i32 = 10;
 pub const SIGUSR2: i32 = 12;
 /// `SIGTERM`.
 pub const SIGTERM: i32 = 15;
+/// `SIGSYS` — delivered for a seccomp KILL action.
+pub const SIGSYS: i32 = 31;
 /// `SIGWINCH`.
 pub const SIGWINCH: i32 = 28;
 /// Default signal disposition.

@@ -15,6 +15,8 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    /// A non-negative JSON integer too large for `i64` but within `u64`.
+    UInt(u64),
     Float(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -45,6 +47,16 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(n) => Some(*n),
+            JsonValue::UInt(n) => i64::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+
+    /// Unsigned integer value, if this is a non-negative JSON integer.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::Int(n) if *n >= 0 => Some(*n as u64),
+            JsonValue::UInt(n) => Some(*n),
             _ => None,
         }
     }
@@ -310,10 +322,18 @@ impl<'a> Parser<'a> {
             text.parse::<f64>()
                 .map(JsonValue::Float)
                 .map_err(|_| self.error("invalid number"))
-        } else {
+        } else if text.starts_with('-') {
             text.parse::<i64>()
                 .map(JsonValue::Int)
                 .map_err(|_| self.error("invalid number"))
+        } else {
+            match text.parse::<i64>() {
+                Ok(value) => Ok(JsonValue::Int(value)),
+                Err(_) => text
+                    .parse::<u64>()
+                    .map(JsonValue::UInt)
+                    .map_err(|_| self.error("invalid number")),
+            }
         }
     }
 }
@@ -329,6 +349,15 @@ mod tests {
         assert_eq!(value.get("b").unwrap().as_str(), Some("x"));
         assert_eq!(value.get("c").unwrap().as_bool(), Some(true));
         assert_eq!(value.get("d"), Some(&JsonValue::Null));
+    }
+
+    #[test]
+    fn parses_full_unsigned_integer_range() {
+        let value = parse("18446744073709551615").unwrap();
+        assert_eq!(value.as_u64(), Some(u64::MAX));
+        assert_eq!(value.as_i64(), None);
+        assert_eq!(parse("-1").unwrap().as_u64(), None);
+        assert!(parse("18446744073709551616").is_err());
     }
 
     #[test]

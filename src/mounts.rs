@@ -55,6 +55,83 @@ pub const MS_STRICTATIME: u64 = 1 << 24;
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;
 
+/// `MS_*` bits with a 1:1 `MOUNT_ATTR_*` equivalent.
+const MOUNT_ATTR_MASK: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+
+/// Translate `MS_*` flags into `MOUNT_ATTR_*` bits. `None` when any bit has no
+/// `mount_setattr(2)` equivalent; the classic `mount(2)` path handles those.
+fn mount_attrs_for(flags: u64) -> Option<u64> {
+    if flags & !MOUNT_ATTR_MASK != 0 {
+        return None;
+    }
+    let mut attrs = 0u64;
+    if flags & MS_RDONLY != 0 {
+        attrs |= sys::MOUNT_ATTR_RDONLY;
+    }
+    if flags & MS_NOSUID != 0 {
+        attrs |= sys::MOUNT_ATTR_NOSUID;
+    }
+    if flags & MS_NODEV != 0 {
+        attrs |= sys::MOUNT_ATTR_NODEV;
+    }
+    if flags & MS_NOEXEC != 0 {
+        attrs |= sys::MOUNT_ATTR_NOEXEC;
+    }
+    Some(attrs)
+}
+
+/// Apply `attr_set` to `target` with `mount_setattr(2)` (Linux 5.12+).
+///
+/// `Ok(true)`: applied. `Ok(false)`: the kernel does not implement
+/// `mount_setattr` (`ENOSYS`) and the caller must fall back to the classic
+/// `mount(2)` remount. `Err(errno)`: any other failure, propagated as-is —
+/// `EPERM` and `EINVAL` are kernel decisions and are never masked as
+/// "unsupported".
+pub(crate) fn set_mount_attrs(
+    target: *const c_char,
+    flags: u32,
+    attr_set: u64,
+) -> std::result::Result<bool, i32> {
+    let attr = sys::MountAttr {
+        attr_set,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: `target` is a NUL-terminated path and `attr` outlives the call.
+    let r = sys::mount_setattr(
+        sys::AT_FDCWD,
+        target,
+        flags,
+        &attr,
+        std::mem::size_of::<sys::MountAttr>(),
+    );
+    if r == 0 {
+        return Ok(true);
+    }
+    let errno = sys::errno();
+    if errno == sys::ENOSYS {
+        return Ok(false);
+    }
+    Err(errno)
+}
+
+/// Classic `mount(2)` bind remount (`MS_REMOUNT | MS_BIND | flags`), used
+/// when `mount_setattr(2)` is unavailable or the flags do not map to
+/// `MOUNT_ATTR_*` bits.
+fn remount_bind_classic(target: *const c_char, flags: u64, data: *const core::ffi::c_void) -> i32 {
+    // SAFETY: `target` is NUL-terminated; `data` is the mount entry's data.
+    unsafe {
+        sys::mount(
+            std::ptr::null(),
+            target,
+            std::ptr::null(),
+            MS_REMOUNT | MS_BIND | flags,
+            data,
+        )
+    }
+}
+
 /// Parsed mount options (`mounts.md` §7.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedOptions {
@@ -364,15 +441,50 @@ pub fn apply(table: &MountTable, rootfs: &CStr) -> ChildResult<()> {
                 )
             };
             if r == 0 && entry.flags & !MS_BIND != 0 {
-                r = unsafe {
-                    sys::mount(
-                        std::ptr::null(),
-                        target.as_ptr(),
-                        std::ptr::null(),
-                        MS_REMOUNT | MS_BIND | (entry.flags & !MS_BIND),
-                        entry.data.as_ptr() as *const core::ffi::c_void,
-                    )
+                let requested = entry.flags & !MS_BIND;
+                // Prefer `mount_setattr(2)` for read-only / nosuid / nodev /
+                // noexec: it works in user namespaces where the classic
+                // `MS_REMOUNT` path can be denied. It cannot carry mount
+                // data, so mounts with data keep the classic remount.
+                // `ENOSYS` means the kernel has no `mount_setattr`; any other
+                // error is propagated (never masked as "unsupported").
+                let attrs = if entry.data.as_bytes().is_empty() {
+                    mount_attrs_for(requested).filter(|attrs| *attrs != 0)
+                } else {
+                    None
                 };
+                match attrs {
+                    Some(attrs) => {
+                        let flags = if entry.recursive {
+                            sys::AT_RECURSIVE
+                        } else {
+                            0
+                        };
+                        match set_mount_attrs(target.as_ptr(), flags, attrs) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                r = remount_bind_classic(
+                                    target.as_ptr(),
+                                    requested,
+                                    entry.data.as_ptr() as *const core::ffi::c_void,
+                                );
+                            }
+                            Err(errno) => {
+                                return Err(ChildError {
+                                    errno,
+                                    msg: "mount",
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        r = remount_bind_classic(
+                            target.as_ptr(),
+                            requested,
+                            entry.data.as_ptr() as *const core::ffi::c_void,
+                        );
+                    }
+                }
             }
             if r == 0 && entry.propagation != 0 {
                 r = unsafe {
@@ -463,20 +575,34 @@ pub fn apply(table: &MountTable, rootfs: &CStr) -> ChildResult<()> {
             });
         }
         if r == 0 {
-            let rr = unsafe {
-                sys::mount(
-                    std::ptr::null(),
-                    target.as_ptr(),
-                    std::ptr::null(),
-                    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_REC,
-                    std::ptr::null(),
-                )
-            };
-            if rr < 0 {
-                return Err(ChildError {
-                    errno: sys::errno(),
-                    msg: "remount readonly path",
-                });
+            // Recursive read-only attribute change; `ENOSYS` (pre-5.12)
+            // falls back to the classic remount below.
+            let applied =
+                match set_mount_attrs(target.as_ptr(), sys::AT_RECURSIVE, sys::MOUNT_ATTR_RDONLY) {
+                    Ok(applied) => applied,
+                    Err(errno) => {
+                        return Err(ChildError {
+                            errno,
+                            msg: "remount readonly path",
+                        });
+                    }
+                };
+            if !applied {
+                let rr = unsafe {
+                    sys::mount(
+                        std::ptr::null(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        MS_REMOUNT | MS_BIND | MS_RDONLY | MS_REC,
+                        std::ptr::null(),
+                    )
+                };
+                if rr < 0 {
+                    return Err(ChildError {
+                        errno: sys::errno(),
+                        msg: "remount readonly path",
+                    });
+                }
             }
         }
     }

@@ -197,7 +197,7 @@ fn payload_does_not_see_injected_descriptors() {
     let (bundle, run) = make_bundle(
         &ws,
         "p",
-        r#"["/busybox","sh","-c","ls /proc/self/fd > /fdlist.txt 2>&1"]"#,
+        r#"["/busybox","sh","-c","/busybox ls /proc/self/fd > /fdlist.txt 2>&1"]"#,
         true,
     );
     let injected: [i32; 4] = [1024, 1025, 4096, 65536];

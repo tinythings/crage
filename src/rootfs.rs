@@ -201,21 +201,35 @@ pub fn finalize_pivot(setup: &RootfsSetup) -> ChildResult<()> {
         do_pivot(setup)?;
     }
 
-    if setup.readonly
-        && unsafe {
-            sys::mount(
-                std::ptr::null(),
-                cstr(ROOT),
-                std::ptr::null(),
-                MS_REMOUNT | MS_BIND | MS_RDONLY,
-                std::ptr::null(),
-            )
-        } < 0
-    {
-        return Err(ChildError {
-            errno: sys::errno(),
-            msg: "remount rootfs readonly",
-        });
+    if setup.readonly {
+        // Non-recursive read-only attribute change (a writable submount under
+        // the rootfs must stay writable). `ENOSYS` (pre-5.12) falls back to
+        // the classic remount.
+        let applied = match crate::mounts::set_mount_attrs(cstr(ROOT), 0, sys::MOUNT_ATTR_RDONLY) {
+            Ok(applied) => applied,
+            Err(errno) => {
+                return Err(ChildError {
+                    errno,
+                    msg: "remount rootfs readonly",
+                });
+            }
+        };
+        if !applied
+            && unsafe {
+                sys::mount(
+                    std::ptr::null(),
+                    cstr(ROOT),
+                    std::ptr::null(),
+                    MS_REMOUNT | MS_BIND | MS_RDONLY,
+                    std::ptr::null(),
+                )
+            } < 0
+        {
+            return Err(ChildError {
+                errno: sys::errno(),
+                msg: "remount rootfs readonly",
+            });
+        }
     }
 
     if unsafe { sys::chdir(cstr(ROOT)) } < 0 {
