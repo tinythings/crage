@@ -1032,6 +1032,30 @@ pub fn exec(
     .unwrap_or_default();
     let exec = args[0].clone();
 
+    // Exec process security fields (`lifecycle.md` §7.8): the same credential
+    // model as the container init (T010) is applied in the grandchild. These
+    // fields were previously accepted but silently ignored for `exec`.
+    let caps = credentials::parse_capabilities(&process.capabilities)?;
+    let credential_setup = credentials::CredentialSetup {
+        caps,
+        uid: process.user.uid,
+        gid: process.user.gid,
+        no_new_privs: process.no_new_privileges,
+        keyring: None,
+        no_new_keyring: false,
+    };
+    let group_setup = userns::UsernsSetup {
+        uid_mappings: Vec::new(),
+        gid_mappings: Vec::new(),
+        container_uid: process.user.uid,
+        container_gid: process.user.gid,
+        additional_gids: process.user.additional_gids.clone(),
+        keep_original_groups: config
+            .annotation("run.oci.keep_original_groups")
+            .map(str::to_owned),
+        skip_idmap_helpers: false,
+    };
+
     // Error pipe: the child reports the failing `setns` (errno) so the CLI can
     // print a diagnostic instead of a silent 255.
     let pipe_fds = set_cloexec_pipe()?;
@@ -1050,11 +1074,13 @@ pub fn exec(
         unsafe { sys::close(err_read) };
         // Child: drop inherited host descriptors before entering the container
         // namespaces, keeping only the namespace descriptors used by the
-        // `setns` calls below (they are `O_CLOEXEC` and are released at the
-        // payload `execve`). This prevents host descriptors from leaking into
-        // an `exec`-ed process.
-        let mut keep = [0i32; 16];
+        // `setns` calls below and the error pipe write end (both are
+        // `O_CLOEXEC` and are released at the payload `execve`). This prevents
+        // host descriptors from leaking into an `exec`-ed process.
+        let mut keep = [0i32; 17];
         let mut n = 0usize;
+        keep[n] = err_write;
+        n += 1;
         for (_, _, file) in &ns {
             if n < keep.len() {
                 keep[n] = file.as_raw_fd();
@@ -1093,10 +1119,22 @@ pub fn exec(
             // SAFETY: exit the intermediate with the payload's code.
             unsafe { sys::_exit(code) }
         }
-        // Grandchild: run the command.
+        // Grandchild: apply the exec process's security context, then run the
+        // command. Errors are reported on the exec error pipe (errno + stage).
+        if unsafe { sys::chdir(cwd.as_ptr()) } < 0 {
+            let _ = report_exec_failure(err_write, sys::errno(), b"chdir", 0);
+            unsafe { sys::_exit(255) }
+        }
+        if let Err(e) = userns::apply_groups(&group_setup) {
+            let _ = report_exec_failure(err_write, e.errno, e.msg.as_bytes(), 0);
+            unsafe { sys::_exit(255) }
+        }
+        if let Err(e) = credentials::apply(&credential_setup) {
+            let _ = report_exec_failure(err_write, e.errno, e.msg.as_bytes(), 0);
+            unsafe { sys::_exit(255) }
+        }
         // SAFETY: valid COW strings; exec replaces the image.
         unsafe {
-            sys::chdir(cwd.as_ptr());
             sys::execve(exec.as_ptr(), argv.as_ptr(), envp.as_ptr());
             sys::_exit(127)
         }
@@ -1120,10 +1158,11 @@ pub fn exec(
     }
     let errno = read_exec_failure(err_read);
     unsafe { sys::close(err_read) };
-    if let Some((errno, what)) = errno {
+    if let Some((errno, what, ns_flag)) = errno {
+        let stage = if ns_flag != 0 { "join" } else { "setup" };
         return Err(CrageError::new(
             errno,
-            format!("exec: join `{what}` failed"),
+            format!("exec: {stage} `{what}` failed"),
         ));
     }
     Ok(sys::wexitstatus(status))
@@ -1218,8 +1257,9 @@ fn write_all(fd: i32, buf: &[u8]) -> isize {
 }
 
 /// Parent side: read the failure record, if any. Non-blocking; returns after
-/// the first `EAGAIN` or `EOF`.
-fn read_exec_failure(fd: i32) -> Option<(i32, String)> {
+/// the first `EAGAIN` or `EOF`. The last field is the namespace flag passed by
+/// the child (`0` for setup stages).
+fn read_exec_failure(fd: i32) -> Option<(i32, String, i32)> {
     let mut buf = [0u8; 300];
     let mut len = 0usize;
     loop {
@@ -1259,7 +1299,13 @@ fn read_exec_failure(fd: i32) -> Option<(i32, String)> {
         return None;
     }
     let text = String::from_utf8_lossy(&buf[8..8 + text_len]).into_owned();
-    Some((errno, text))
+    let flag = i32::from_le_bytes([
+        buf[8 + text_len],
+        buf[8 + text_len + 1],
+        buf[8 + text_len + 2],
+        buf[8 + text_len + 3],
+    ]);
+    Some((errno, text, flag))
 }
 
 /// `delete`: remove the state directory, killing a running init unless stopped.
