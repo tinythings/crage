@@ -97,7 +97,10 @@ impl RootfsSetup {
             )
         })?;
         let rootfs = CString::new(resolved.as_os_str().as_bytes()).map_err(|_| {
-            CrageError::new(0, format!("rootfs path contains NUL: `{}`", resolved.display()))
+            CrageError::new(
+                0,
+                format!("rootfs path contains NUL: `{}`", resolved.display()),
+            )
         })?;
         let propagation = propagation
             .and_then(parse_propagation)
@@ -250,13 +253,7 @@ fn do_pivot(setup: &RootfsSetup) -> ChildResult<()> {
             msg: "open `/`",
         });
     }
-    let new_root = unsafe {
-        sys::open(
-            setup.rootfs.as_ptr(),
-            O_DIRECTORY | O_PATH | O_CLOEXEC,
-            0,
-        )
-    };
+    let new_root = unsafe { sys::open(setup.rootfs.as_ptr(), O_DIRECTORY | O_PATH | O_CLOEXEC, 0) };
     if new_root < 0 {
         unsafe { sys::close(old_root) };
         return Err(ChildError {
@@ -265,8 +262,7 @@ fn do_pivot(setup: &RootfsSetup) -> ChildResult<()> {
         });
     }
 
-    if unsafe { sys::fchdir(new_root) } < 0
-        || unsafe { sys::pivot_root(cstr(DOT), cstr(DOT)) } < 0
+    if unsafe { sys::fchdir(new_root) } < 0 || unsafe { sys::pivot_root(cstr(DOT), cstr(DOT)) } < 0
     {
         let errno = sys::errno();
         unsafe {
