@@ -1108,6 +1108,103 @@ fn exec_without_net_namespace_succeeds_unprivileged() {
     let _ = run(&["--root", root, "delete", "-f", "en1"]);
 }
 
+/// CB-B008: containerd-shim-runc-v2 invokes exec as
+/// `crage ... --log <log.json> --log-format json exec --process <process.json> <id>`.
+/// The standalone OCI process document supplies args/env/cwd, and the payload
+/// exit status must propagate (not the runtime's 255).
+#[test]
+fn exec_process_file_matches_shim_invocation() {
+    let Some(b) = busybox_bundle_ns(
+        "execproc",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "xp1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    let log = b._dir.path().join("log.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","echo","from-process"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let out = run(&[
+        "--root",
+        root,
+        "--log",
+        log.to_str().unwrap(),
+        "--log-format",
+        "json",
+        "exec",
+        "--process",
+        spec.to_str().unwrap(),
+        "xp1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "exec --process: {:?}", out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("from-process"),
+        "exec output: {:?}",
+        out
+    );
+
+    // The payload's own exit code propagates through the `--process` path.
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","sh","-c","exit 3"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let out = run(&[
+        "--root",
+        root,
+        "exec",
+        "--process",
+        spec.to_str().unwrap(),
+        "xp1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "payload status: {:?}", out);
+
+    let _ = run(&["--root", root, "kill", "xp1"]);
+    let _ = run(&["--root", root, "delete", "-f", "xp1"]);
+}
+
+/// CB-B008: malformed, missing and unsupported process documents are exec
+/// runtime errors (exit 255 per `cli.md` CLI-4) and are never silently ignored.
+#[test]
+fn exec_process_file_errors_exit_255() {
+    let dir = StateDir::new();
+    let out = run(&["exec", "--process", "/nonexistent/crage-process.json", "x"]);
+    assert_eq!(out.status.code(), Some(255), "missing file: {:?}", out);
+
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, "{not json").unwrap();
+    let out = run(&["exec", "--process", bad.to_str().unwrap(), "x"]);
+    assert_eq!(out.status.code(), Some(255), "malformed: {:?}", out);
+
+    let lsm = dir.path().join("lsm.json");
+    std::fs::write(
+        &lsm,
+        r#"{"cwd":"/","args":["/bin/true"],"apparmorProfile":"unconfined"}"#,
+    )
+    .unwrap();
+    let out = run(&["exec", "--process", lsm.to_str().unwrap(), "x"]);
+    assert_eq!(out.status.code(), Some(255), "unsupported: {:?}", out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("apparmorProfile"),
+        "unsupported setting not named: {stderr}"
+    );
+}
+
 // ---- Executable isolation (security/CVE-2019-5736.md, T025) ---------------
 
 fn pid_of(state: &str) -> i32 {
