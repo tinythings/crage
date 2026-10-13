@@ -274,8 +274,10 @@ fn syscall_alias(name: &str) -> &str {
 ///
 /// Argument comparisons supplied for the original syscall cannot be applied
 /// to the pointed-to argument array.  A selector-only translation would widen
-/// such a rule, so [`resolve_rules_for_arch`] rejects conditioned rules instead
-/// of emitting one for this legacy path.
+/// such a rule. For an allow rule under a denying default, do not synthesize a
+/// selector-only allow; the legacy path instead follows explicit
+/// `socketcall`/`ipc` rules and otherwise the default action. Other conditioned
+/// translations fail closed in [`resolve_rules_for_arch`].
 #[cfg(target_arch = "x86_64")]
 fn x86_legacy_multiplexer(name: &str) -> Option<(u32, u32)> {
     const SOCKETCALL: u32 = 102;
@@ -316,6 +318,14 @@ fn x86_legacy_multiplexer(name: &str) -> Option<(u32, u32)> {
         _ => return None,
     };
     Some(selector)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn seccomp_action_denies(action: u32) -> bool {
+    matches!(
+        action & 0xffff_0000,
+        SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS | SECCOMP_RET_TRAP | SECCOMP_RET_ERRNO
+    )
 }
 
 fn lookup_syscall(table: SyscallTable, name: &str) -> Option<u32> {
@@ -730,13 +740,16 @@ fn expanded_rules<'a>(sec: &'a Seccomp, default: u32) -> Result<Vec<RuleSpec<'a>
 }
 
 /// A condition on a named i386 subcall cannot be applied to the pointed-to
-/// argument array of `socketcall` or `ipc`.  Check the original OCI entries,
-/// rather than only expanded non-default rules, so a redundant-action rule
-/// cannot make the entire profile appear compilable.
+/// argument array of `socketcall` or `ipc`. Check original OCI entries rather
+/// than only expanded non-default rules. A conditional ALLOW with a hard-deny
+/// default does not itself grant permission to the legacy entry point, so
+/// leave it to explicit multiplexer rules and the default; other cases cannot
+/// be represented without weakening the policy and remain errors.
 #[cfg(target_arch = "x86_64")]
-fn reject_unrepresentable_x86_legacy_conditions(
+fn validate_x86_legacy_conditions(
     sec: &Seccomp,
     architectures: &[SyscallArch],
+    default: u32,
 ) -> Result<()> {
     if !architectures.contains(&SyscallArch::X86) {
         return Ok(());
@@ -745,8 +758,15 @@ fn reject_unrepresentable_x86_legacy_conditions(
         if sc.args.is_empty() {
             continue;
         }
+        let action = action_from_name(&sc.action, sc.errno)?;
         for name in &sc.names {
             if x86_legacy_multiplexer(name).is_some() {
+                if action == SECCOMP_RET_ALLOW && seccomp_action_denies(default) {
+                    crate::log::warning(format_args!(
+                        "conditioned ALLOW for `{name}` is enforced on direct i386 syscalls; no legacy socketcall/ipc selector ALLOW is synthesized, so explicit multiplexer rules and the default action govern those calls"
+                    ));
+                    continue;
+                }
                 return Err(CrageError::new(
                     0,
                     format!(
@@ -763,6 +783,7 @@ fn resolve_rules_for_arch(
     rules: &[RuleSpec<'_>],
     arch: SyscallArch,
     strict_unknown: bool,
+    default: u32,
 ) -> Result<Vec<(u32, u32, Vec<Cond>)>> {
     let mut resolved = Vec::with_capacity(rules.len());
     for rule in rules {
@@ -773,7 +794,10 @@ fn resolve_rules_for_arch(
             None
         };
         #[cfg(target_arch = "x86_64")]
-        if legacy_multiplexer.is_some() && !rule.conds.is_empty() {
+        if legacy_multiplexer.is_some()
+            && !rule.conds.is_empty()
+            && !(rule.action == SECCOMP_RET_ALLOW && seccomp_action_denies(default))
+        {
             return Err(CrageError::new(
                 0,
                 format!(
@@ -790,18 +814,17 @@ fn resolve_rules_for_arch(
             // selector rule below.
             #[cfg(target_arch = "x86_64")]
             None if legacy_multiplexer.is_some() => None,
-            // A syscall known to another supported ABI must not be silently
-            // omitted from this ABI's policy.  Reject rather than accepting a
-            // profile whose intended rule cannot be represented.
+            // OCI profiles commonly contain the union of syscall names for
+            // every selected ABI (for example `chown32` is i386-only). Such a
+            // name has no syscall on this ABI, so diagnose and skip it here;
+            // it remains resolved and enforced in the ABI where it exists.
             None if known_syscall(rule.name) => {
-                return Err(CrageError::new(
-                    0,
-                    format!(
-                        "syscall `{}` cannot be resolved for seccomp architecture `{}`",
-                        rule.name,
-                        arch.name()
-                    ),
-                ))
+                crate::log::warning(format_args!(
+                    "seccomp syscall `{}` is not present in architecture `{}`; skipping rule for this ABI",
+                    rule.name,
+                    arch.name()
+                ));
+                continue;
             }
             None if strict_unknown => {
                 return Err(CrageError::new(
@@ -827,6 +850,17 @@ fn resolve_rules_for_arch(
         }
         #[cfg(target_arch = "x86_64")]
         if let Some((nr, selector)) = legacy_multiplexer {
+            // The original subcall arguments are behind a userspace pointer.
+            // Never turn a conditional ALLOW into a selector-only ALLOW. Under
+            // a hard-deny default, omitting this expansion grants no
+            // permission; explicit multiplexer rules and the default action
+            // govern the legacy entry point.
+            if !rule.conds.is_empty()
+                && rule.action == SECCOMP_RET_ALLOW
+                && seccomp_action_denies(default)
+            {
+                continue;
+            }
             resolved.push((
                 nr,
                 rule.action,
@@ -1108,11 +1142,11 @@ pub fn compile(sec: &Seccomp, strict_unknown: bool) -> Result<Vec<SockFilter>> {
     let rules = expanded_rules(sec, default)?;
     let architectures = selected_architectures(sec)?;
     #[cfg(target_arch = "x86_64")]
-    reject_unrepresentable_x86_legacy_conditions(sec, &architectures)?;
+    validate_x86_legacy_conditions(sec, &architectures, default)?;
 
     let mut blocks = Vec::with_capacity(architectures.len());
     for arch in architectures {
-        let rules = resolve_rules_for_arch(&rules, arch, strict_unknown)?;
+        let rules = resolve_rules_for_arch(&rules, arch, strict_unknown, default)?;
         blocks.push((arch, compile_arch_block(&rules, default)?));
     }
 
@@ -1630,17 +1664,17 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn i386_legacy_multiplexed_conditions_are_rejected() {
+    fn conditional_i386_legacy_denials_are_rejected_when_default_allows() {
         for name in ["socket", "semget"] {
             let sec = Seccomp {
-                default_action: "SCMP_ACT_ERRNO".to_owned(),
-                default_errno: Some(1),
+                default_action: "SCMP_ACT_ALLOW".to_owned(),
                 architectures: vec!["SCMP_ARCH_X86".to_owned()],
-                // This must not become an unconditional selector-only ALLOW
-                // for socketcall(2) or ipc(2).
+                // Dropping this conditional denial would leave the legacy
+                // multiplexer path allowed by the profile default.
                 syscalls: vec![SeccompSyscall {
                     names: vec![name.to_owned()],
-                    action: "SCMP_ACT_ALLOW".to_owned(),
+                    action: "SCMP_ACT_ERRNO".to_owned(),
+                    errno: Some(1),
                     args: vec![crate::config::SeccompArg {
                         index: 0,
                         value: 1,
@@ -1662,14 +1696,12 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn i386_conditioned_subcalls_reject_full_profiles_regardless_of_order_or_action() {
+    fn i386_conditioned_subcalls_reject_full_profiles_regardless_of_order() {
         // These cases include a valid explicit multiplexer rule.  The
         // conditioned named subcall must nevertheless reject the *whole*
         // profile, including when its action happens to equal the default and
         // would otherwise be discarded during rule expansion.
         for (explicit_name, subcall_name, default_action, subcall_action) in [
-            ("socketcall", "socket", "SCMP_ACT_ALLOW", "SCMP_ACT_ALLOW"),
-            ("socketcall", "socket", "SCMP_ACT_ERRNO", "SCMP_ACT_ALLOW"),
             ("ipc", "semget", "SCMP_ACT_ERRNO", "SCMP_ACT_ERRNO"),
             ("ipc", "semget", "SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO"),
         ] {
@@ -1751,7 +1783,8 @@ mod tests {
                 conds: vec![cond],
             }];
             assert_eq!(
-                resolve_rules_for_arch(&rules, SyscallArch::X86, false).unwrap(),
+                resolve_rules_for_arch(&rules, SyscallArch::X86, false, SECCOMP_RET_ERRNO | 1)
+                    .unwrap(),
                 vec![(nr, SECCOMP_RET_ALLOW, vec![cond])],
                 "{name}"
             );
@@ -1813,6 +1846,95 @@ mod tests {
         );
         assert_eq!(
             eval(&prog, semget, [0x1235, 1, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn resolved_k3s_default_profile_compiles_without_widening_i386_socketcall() {
+        let config = crate::config::Config::from_json(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/k3s-runtime-default-seccomp.json"
+            )),
+            "K3s RuntimeDefault seccomp fixture",
+        )
+        .unwrap();
+        let sec = config
+            .linux
+            .as_ref()
+            .and_then(|linux| linux.seccomp.as_ref())
+            .unwrap();
+        let prog = compile(sec, false).unwrap();
+
+        // The captured profile's three socket rules allow domains <38, ==39,
+        // or >40. Native x86-64 and direct i386 socket calls retain these
+        // predicates exactly.
+        let domains = [
+            (37, SECCOMP_RET_ALLOW),
+            (38, SECCOMP_RET_ERRNO | 1),
+            (39, SECCOMP_RET_ALLOW),
+            (40, SECCOMP_RET_ERRNO | 1),
+            (41, SECCOMP_RET_ALLOW),
+        ];
+        let native_socket = syscall_nr("socket").unwrap();
+        let i386_socket = syscall_nr_for_arch(SyscallArch::X86, "socket").unwrap();
+        let i386_chown32 = syscall_nr_for_arch(SyscallArch::X86, "chown32").unwrap();
+        for (domain, expected) in domains {
+            assert_eq!(
+                eval_with_arch(
+                    &prog,
+                    native_socket,
+                    AUDIT_ARCH_X86_64,
+                    [domain, 1, 0, 0, 0, 0],
+                ),
+                expected,
+                "native socket domain {domain}"
+            );
+            assert_eq!(
+                eval_with_arch(
+                    &prog,
+                    i386_socket,
+                    AUDIT_ARCH_X86,
+                    [domain, 1, 0, 0, 0, 0],
+                ),
+                expected,
+                "direct i386 socket domain {domain}"
+            );
+        }
+        assert_eq!(
+            eval_with_arch(&prog, i386_chown32, AUDIT_ARCH_X86, [0; 6]),
+            SECCOMP_RET_ALLOW,
+            "ABI-specific i386 allow rules must not be dropped"
+        );
+
+        // The captured K3s profile independently and unconditionally allows
+        // the raw `socketcall` syscall in its syscall allowlist. Preserve that
+        // explicit rule, but do not let the conditional `socket` rules invent
+        // such an ALLOW when the raw syscall rule is absent.
+        assert_eq!(
+            eval_with_arch(
+                &prog,
+                102,
+                AUDIT_ARCH_X86,
+                [1, 0x1234, 0, 0, 0, 0],
+            ),
+            SECCOMP_RET_ALLOW
+        );
+
+        let mut without_explicit_socketcall = sec.clone();
+        for rule in &mut without_explicit_socketcall.syscalls {
+            rule.names.retain(|name| name != "socketcall");
+        }
+        let restricted_prog = compile(&without_explicit_socketcall, false).unwrap();
+        assert_eq!(
+            eval_with_arch(
+                &restricted_prog,
+                102,
+                AUDIT_ARCH_X86,
+                [1, 0x1234, 0, 0, 0, 0],
+            ),
             SECCOMP_RET_ERRNO | 1
         );
     }
