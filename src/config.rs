@@ -339,6 +339,63 @@ fn string_array(value: &JsonValue, key: &str) -> Vec<String> {
 
 fn parse_process(value: &JsonValue, source: &str) -> Result<Process> {
     let process = value.get("process").expect("caller checked object");
+    parse_process_object(process, source)
+}
+
+/// Load a standalone OCI process document (`exec --process FILE`).
+///
+/// The document is the OCI `process` object itself, not a container config.
+/// Security-sensitive settings CRAGE cannot apply are rejected explicitly
+/// rather than silently ignored (`spec/subsystems/cli.md` §2.3).
+pub fn load_exec_process(path: &Path) -> Result<Process> {
+    let input = std::fs::read_to_string(path).map_err(|e| {
+        CrageError::new(
+            e.raw_os_error().unwrap_or(0),
+            format!("cannot read the file: {}", path.display()),
+        )
+    })?;
+    parse_exec_process(&input, &path.display().to_string())
+}
+
+/// Parse and validate a standalone OCI process document.
+fn parse_exec_process(input: &str, source: &str) -> Result<Process> {
+    let value = json::parse(input).map_err(|e| load_error(source, e.to_string()))?;
+    if !matches!(value, JsonValue::Object(_)) {
+        return Err(load_error(source, "expected a JSON object"));
+    }
+    // LSM labels are not implemented (T019/B007); fail closed instead of
+    // dropping a security-sensitive setting.
+    for key in ["apparmorProfile", "selinuxLabel"] {
+        if value.get(key).is_some() {
+            return Err(CrageError::new(
+                0,
+                format!("exec process field `{key}` is not supported"),
+            ));
+        }
+    }
+    let process = parse_process_object(&value, source)?;
+    if process.terminal {
+        return Err(CrageError::new(
+            0,
+            "exec with a terminal is not supported (no console socket support)",
+        ));
+    }
+    if process.user.umask.is_some() {
+        return Err(CrageError::new(
+            0,
+            "exec process field `user.umask` is not supported",
+        ));
+    }
+    if !process.rlimits.is_empty() {
+        return Err(CrageError::new(
+            0,
+            "exec process rlimits are not supported",
+        ));
+    }
+    Ok(process)
+}
+
+fn parse_process_object(process: &JsonValue, source: &str) -> Result<Process> {
     let cwd = process
         .get("cwd")
         .and_then(JsonValue::as_str)
@@ -1024,6 +1081,71 @@ mod tests {
             assert!(
                 Config::from_json(&json, "config.json").is_err(),
                 "malformed seccomp accepted: {seccomp}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_process_document_is_parsed() {
+        let json = r#"{
+            "terminal": false,
+            "user": {"uid": 65534, "gid": 65534, "additionalGids": [65534]},
+            "args": ["/usr/bin/app", "verify"],
+            "env": ["PATH=/usr/bin"],
+            "cwd": "/data",
+            "capabilities": {"bounding": ["CAP_CHOWN"], "effective": [], "permitted": []},
+            "noNewPrivileges": true
+        }"#;
+        let process = parse_exec_process(json, "process.json").unwrap();
+        assert_eq!(process.args, ["/usr/bin/app", "verify"]);
+        assert_eq!(process.env, ["PATH=/usr/bin"]);
+        assert_eq!(process.cwd, "/data");
+        assert_eq!(process.user.uid, 65534);
+        assert_eq!(process.user.gid, 65534);
+        assert_eq!(process.user.additional_gids, [65534]);
+        assert!(process.no_new_privileges);
+        assert_eq!(process.capabilities.bounding, ["CAP_CHOWN"]);
+    }
+
+    #[test]
+    fn exec_process_rejects_malformed_documents() {
+        for bad in ["", "{", "[]", "\"x\"", r#"{"args":["/bin/true"]}"#] {
+            assert!(
+                parse_exec_process(bad, "process.json").is_err(),
+                "accepted malformed process document: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_process_rejects_unsupported_security_fields() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"{"cwd":"/","terminal":true,"args":["/bin/true"]}"#,
+                "terminal",
+            ),
+            (
+                r#"{"cwd":"/","args":["/bin/true"],"apparmorProfile":"unconfined"}"#,
+                "apparmorProfile",
+            ),
+            (
+                r#"{"cwd":"/","args":["/bin/true"],"selinuxLabel":"system_u:system_r:x"}"#,
+                "selinuxLabel",
+            ),
+            (
+                r#"{"cwd":"/","args":["/bin/true"],"user":{"uid":0,"gid":0,"umask":18}}"#,
+                "umask",
+            ),
+            (
+                r#"{"cwd":"/","args":["/bin/true"],"rlimits":[{"type":"RLIMIT_NOFILE","hard":1024,"soft":1024}]}"#,
+                "rlimits",
+            ),
+        ];
+        for (json, needle) in cases {
+            let err = parse_exec_process(json, "process.json").unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "error `{err}` lacks `{needle}`"
             );
         }
     }
