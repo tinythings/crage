@@ -46,6 +46,7 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
     }
 
     let mut ctx = lifecycle::simple_context(global, id);
+    ctx.detach = scanned.has("detach");
     // `--pid-file` is the OCI exec pid contract used by
     // containerd-shim-runc-v2: the host-visible pid of the exec payload is
     // published only after the `execve` success gate (`lifecycle.md` §7.8).
