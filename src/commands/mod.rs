@@ -14,8 +14,8 @@ pub mod lifecycle;
 pub mod list;
 pub mod pause;
 pub mod ps;
-pub mod run;
 pub mod resume;
+pub mod run;
 pub mod spec;
 pub mod start;
 pub mod state;
@@ -87,8 +87,8 @@ mod tests {
     #[test]
     fn host_only_commands_skip_isolation() {
         for name in [
-            "state", "spec", "list", "ps", "start", "kill", "delete", "pause", "resume",
-            "update", "version",
+            "state", "spec", "list", "ps", "start", "kill", "delete", "pause", "resume", "update",
+            "version",
         ] {
             assert!(
                 !requires_executable_isolation(name),
