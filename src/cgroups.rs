@@ -69,9 +69,8 @@ impl Cgroup {
     /// (`cgroups.md` §7.4).
     pub fn create(cgroups_path: Option<&str>, id: &str, mode: CgroupMode) -> Result<Cgroup> {
         if mode == CgroupMode::Hybrid {
-            let controllers =
-                std::fs::read_to_string("/sys/fs/cgroup/unified/cgroup.controllers")
-                    .unwrap_or_default();
+            let controllers = std::fs::read_to_string("/sys/fs/cgroup/unified/cgroup.controllers")
+                .unwrap_or_default();
             if !controllers.trim().is_empty() {
                 return Err(CrageError::new(
                     0,
@@ -149,9 +148,8 @@ impl Cgroup {
 
     /// PIDs currently in the cgroup.
     pub fn processes(&self) -> Result<Vec<i32>> {
-        let content = std::fs::read_to_string(self.path.join("cgroup.procs")).map_err(|e| {
-            CrageError::new(e.raw_os_error().unwrap_or(0), "read cgroup.procs")
-        })?;
+        let content = std::fs::read_to_string(self.path.join("cgroup.procs"))
+            .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "read cgroup.procs"))?;
         Ok(content
             .lines()
             .filter_map(|l| l.trim().parse::<i32>().ok())
@@ -232,7 +230,10 @@ mod tests {
     #[test]
     fn v2_root_selection() {
         assert_eq!(v2_root(CgroupMode::Unified).unwrap(), "/sys/fs/cgroup");
-        assert_eq!(v2_root(CgroupMode::Hybrid).unwrap(), "/sys/fs/cgroup/unified");
+        assert_eq!(
+            v2_root(CgroupMode::Hybrid).unwrap(),
+            "/sys/fs/cgroup/unified"
+        );
         assert!(v2_root(CgroupMode::Legacy).is_err());
     }
 
