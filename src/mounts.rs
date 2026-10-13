@@ -276,6 +276,26 @@ fn to_cstring(value: &str) -> CString {
     CString::new(value).unwrap_or_else(|_| CString::new("").expect("empty is valid"))
 }
 
+/// Reject a destination / masked / read-only path that could leave the rootfs:
+/// it must be absolute and contain no `..` component. Confinement is lexical
+/// (the path is later resolved as `<rootfs>/<path>`); symlink confinement via
+/// `RESOLVE_IN_ROOT` is the spec's separate, still-unimplemented facility.
+fn validate_confined_path(kind: &str, path: &str) -> Result<()> {
+    if !path.starts_with('/') {
+        return Err(CrageError::new(
+            0,
+            format!("{kind} must be absolute: `{path}`"),
+        ));
+    }
+    if path.split('/').any(|component| component == "..") {
+        return Err(CrageError::new(
+            0,
+            format!("{kind} escapes the rootfs: `{path}`"),
+        ));
+    }
+    Ok(())
+}
+
 impl MountTable {
     /// Build the table from a config's mounts and path lists.
     pub fn new(
@@ -285,6 +305,7 @@ impl MountTable {
     ) -> Result<MountTable> {
         let mut entries = Vec::with_capacity(mounts.len());
         for mount in mounts {
+            validate_confined_path("mount destination", &mount.destination)?;
             let (flags, data) = if mount.options.is_empty() {
                 let (flags, data) = default_flags(&mount.destination);
                 (flags, data.to_owned())
@@ -329,6 +350,13 @@ impl MountTable {
             });
         }
 
+        for path in masked_paths {
+            validate_confined_path("masked path", path)?;
+        }
+        for path in readonly_paths {
+            validate_confined_path("read-only path", path)?;
+        }
+
         Ok(MountTable {
             entries,
             masked_paths: masked_paths.iter().map(|p| to_cstring(p)).collect(),
@@ -336,7 +364,6 @@ impl MountTable {
         })
     }
 }
-
 /// Join `rootfs` + `destination` into `buf`, returning a NUL-terminated view.
 fn join_path<'a>(buf: &'a mut [u8], rootfs: &CStr, suffix: &CStr) -> Option<&'a CStr> {
     let root = rootfs.to_bytes();
@@ -350,9 +377,11 @@ fn join_path<'a>(buf: &'a mut [u8], rootfs: &CStr, suffix: &CStr) -> Option<&'a 
     CStr::from_bytes_with_nul(&buf[..root.len() + tail.len() + 1]).ok()
 }
 
-fn ensure_dir(path: &CStr) -> ChildResult<()> {
-    // mkdir -p: create every intermediate component (ignoring EEXIST). Uses a
-    // stack scratch buffer so the child path stays allocation-free.
+/// Create every intermediate directory of `path` — its prefixes ending in `/`
+/// — ignoring `EEXIST`. Runs on a stack scratch buffer so the child path stays
+/// allocation-free. The caller passes an already-confined `rootfs`-prefixed
+/// path, so nothing outside the container root is created.
+fn mkdir_intermediates(path: &CStr) -> ChildResult<()> {
     let bytes = path.to_bytes();
     if bytes.len() + 1 > 4096 {
         return Err(ChildError {
@@ -374,6 +403,13 @@ fn ensure_dir(path: &CStr) -> ChildResult<()> {
             buf[i] = b'/';
         }
     }
+    Ok(())
+}
+
+fn ensure_dir(path: &CStr) -> ChildResult<()> {
+    // mkdir -p: every intermediate component (ignoring EEXIST), then the
+    // destination directory itself.
+    mkdir_intermediates(path)?;
     // SAFETY: `path` is a valid NUL-terminated path.
     let r = unsafe { sys::mkdir(path.as_ptr(), 0o755) };
     if r < 0 && sys::errno() != EEXIST {
@@ -388,6 +424,9 @@ fn ensure_dir(path: &CStr) -> ChildResult<()> {
 fn ensure_file(path: &CStr) -> ChildResult<()> {
     const O_WRONLY: i32 = 1;
     const O_CREAT: i32 = 0o100;
+    // A file destination can lack its parents entirely (e.g. `/etc` in a
+    // minimal pause rootfs); create them, then open/create the file itself.
+    mkdir_intermediates(path)?;
     // SAFETY: raw open on a NUL-terminated path.
     let fd = unsafe { sys::open(path.as_ptr(), O_WRONLY | O_CREAT, 0o644) };
     if fd < 0 {
