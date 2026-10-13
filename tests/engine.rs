@@ -9,7 +9,9 @@ use crage::config::{Config, IdMapping, Mount, Namespace};
 use crage::process::{
     spawn_init, spawn_init_inner, spawn_init_with, CloneStrategy, ContainerSetup, EntryFn, Spawned,
 };
-use crage::{cgroups, container, credentials, liveness, mounts, namespaces, rootfs, status, sys, userns};
+use crage::{
+    cgroups, container, credentials, liveness, mounts, namespaces, rootfs, status, sys, userns,
+};
 use std::io::Write;
 
 // ---------------------------------------------------------------------------
@@ -91,7 +93,11 @@ fn parse_triple(bytes: &[u8]) -> Option<(u32, u32, u32)> {
     ))
 }
 
-fn spawn_and_wait(plan: &namespaces::NamespacePlan, strategy: CloneStrategy, entry: EntryFn) -> i32 {
+fn spawn_and_wait(
+    plan: &namespaces::NamespacePlan,
+    strategy: CloneStrategy,
+    entry: EntryFn,
+) -> i32 {
     let Spawned { pid, sync, .. } = spawn_init(plan, None, strategy, entry).unwrap();
     assert!(pid > 0, "expected a positive pid, got {pid}");
     // SAFETY: `kill(pid, 0)` only probes existence.
@@ -124,7 +130,10 @@ fn wait_reaped(pid: i32) -> bool {
 
 fn t_spawns_trivial_init_and_reports_live_pid() {
     let plan = namespaces::plan(&[], 0).unwrap();
-    assert_eq!(spawn_and_wait(&plan, CloneStrategy::Auto, entry_sleep_exit), 42);
+    assert_eq!(
+        spawn_and_wait(&plan, CloneStrategy::Auto, entry_sleep_exit),
+        42
+    );
 }
 
 fn t_forced_clone_fallback_spawns() {
@@ -205,9 +214,14 @@ fn t_rootfs_pivot_isolates_and_switches_root() {
         rootfs: Some(rootfs_setup),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync, .. } =
-        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_isolation)
-            .unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_rootfs_isolation,
+    )
+    .unwrap();
     let mut status = 0i32;
     // SAFETY: `status` is a valid out pointer.
     let r = unsafe { sys::waitpid(pid, &mut status, 0) };
@@ -279,14 +293,23 @@ fn t_no_pivot_still_isolates() {
         rootfs: Some(rootfs_setup),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync, .. } =
-        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_isolation)
-            .unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_rootfs_isolation,
+    )
+    .unwrap();
     let mut status = 0i32;
     // SAFETY: `status` is a valid out pointer.
     let r = unsafe { sys::waitpid(pid, &mut status, 0) };
     assert_eq!(r, pid);
-    assert_eq!(sys::wexitstatus(status), 0, "--no-pivot isolation check failed");
+    assert_eq!(
+        sys::wexitstatus(status),
+        0,
+        "--no-pivot isolation check failed"
+    );
     drop(sync);
 }
 
@@ -311,9 +334,14 @@ fn t_rootfs_readonly_is_enforced() {
         rootfs: Some(rootfs_setup),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync, .. } =
-        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_rootfs_readonly)
-            .unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_rootfs_readonly,
+    )
+    .unwrap();
     let mut status = 0i32;
     // SAFETY: `status` is a valid out pointer.
     let r = unsafe { sys::waitpid(pid, &mut status, 0) };
@@ -369,8 +397,14 @@ fn t_credentials_are_applied() {
         }),
         ..ContainerSetup::default()
     };
-    let Spawned { pid, sync, .. } =
-        spawn_init_with(&plan, Some(&setup), None, CloneStrategy::Auto, entry_capabilities).unwrap();
+    let Spawned { pid, sync, .. } = spawn_init_with(
+        &plan,
+        Some(&setup),
+        None,
+        CloneStrategy::Auto,
+        entry_capabilities,
+    )
+    .unwrap();
     let mut status = 0i32;
     // SAFETY: `status` is a valid out pointer.
     let r = unsafe { sys::waitpid(pid, &mut status, 0) };
@@ -452,7 +486,11 @@ fn t_userns_single_map_denies_setgroups() {
     // SAFETY: `status` is a valid out pointer.
     let r = unsafe { sys::waitpid(pid, &mut status, 0) };
     assert_eq!(r, pid);
-    assert_eq!(sys::wexitstatus(status), 0, "userns single-map check failed");
+    assert_eq!(
+        sys::wexitstatus(status),
+        0,
+        "userns single-map check failed"
+    );
     drop(sync);
 }
 
@@ -571,7 +609,11 @@ fn t_userns_helper_maps_multi_range_and_groups() {
     // SAFETY: `status` is a valid out pointer.
     let r = unsafe { sys::waitpid(spawned.pid, &mut status, 0) };
     assert_eq!(r, spawned.pid);
-    assert_eq!(sys::wexitstatus(status), 0, "multi-range/groups check failed");
+    assert_eq!(
+        sys::wexitstatus(status),
+        0,
+        "multi-range/groups check failed"
+    );
     drop(spawned.sync);
 }
 
@@ -669,7 +711,11 @@ fn t_mounts_tmpfs_bind_masked_and_readonly() {
             destination: "/mnt".to_owned(),
             typ: Some("tmpfs".to_owned()),
             source: Some("tmpfs".to_owned()),
-            options: vec!["nosuid".to_owned(), "nodev".to_owned(), "mode=755".to_owned()],
+            options: vec![
+                "nosuid".to_owned(),
+                "nodev".to_owned(),
+                "mode=755".to_owned(),
+            ],
         },
         Mount {
             destination: "/bind".to_owned(),
@@ -932,7 +978,11 @@ fn t_lifecycle_create_state_start_wait_delete() {
     // SAFETY: waiting on our own child.
     let r = unsafe { sys::waitpid(pid, &mut st, 0) };
     assert_eq!(r, pid);
-    assert_eq!(sys::wexitstatus(st), 42, "payload exit status not propagated");
+    assert_eq!(
+        sys::wexitstatus(st),
+        42,
+        "payload exit status not propagated"
+    );
 
     container::delete(&c, true).unwrap();
     assert!(!dir.exists(), "state dir not removed by delete");
@@ -978,7 +1028,11 @@ fn t_cgroup_placement_freeze_destroy() {
     let cg = cgroups::Cgroup {
         path: std::path::PathBuf::from(&st.cgroup_path),
     };
-    assert!(cg.path.is_dir(), "cgroup dir missing: {}", cg.path.display());
+    assert!(
+        cg.path.is_dir(),
+        "cgroup dir missing: {}",
+        cg.path.display()
+    );
     assert!(
         cg.processes().unwrap().contains(&pid),
         "init pid not in cgroup.procs"
@@ -1003,7 +1057,15 @@ fn t_cgroup_placement_freeze_destroy() {
     assert!(gone, "cgroup not removed by delete: {}", cg.path.display());
 }
 
-fn setup_hook_bundle(name: &str, hooks_json: &str) -> Option<(TempDir, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+fn setup_hook_bundle(
+    name: &str,
+    hooks_json: &str,
+) -> Option<(
+    TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+)> {
     if !std::path::Path::new("/bin/busybox").exists() {
         eprintln!("skip: /bin/busybox not available");
         return None;
@@ -1076,7 +1138,10 @@ fn t_hooks_fire_in_all_phases() {
         assert!(log.contains(phase), "host hooks missing {phase}: {log}");
     }
     let sc = std::fs::read_to_string(rootfs.join("container-hooks")).unwrap_or_default();
-    assert!(sc.contains("startContainer"), "startContainer did not run: {sc}");
+    assert!(
+        sc.contains("startContainer"),
+        "startContainer did not run: {sc}"
+    );
 }
 
 fn t_hook_timeout_is_enforced() {
@@ -1085,8 +1150,7 @@ fn t_hook_timeout_is_enforced() {
     let hooks = format!(
         r#"{{"prestart":[{{"path":"/bin/sh","args":["/bin/sh","-c","sleep 30"],"timeout":1}}]}}"#
     );
-    let Some((_td, _base, config_path, run_root)) =
-        setup_hook_bundle("t020-timeout", &hooks)
+    let Some((_td, _base, config_path, run_root)) = setup_hook_bundle("t020-timeout", &hooks)
     else {
         return;
     };
@@ -1165,7 +1229,10 @@ fn t_hook_stdin_and_output_redirection() {
 
     // run.oci.hooks.stdout redirection.
     let stdout = std::fs::read_to_string(&stdout_capture).unwrap_or_default();
-    assert!(stdout.contains("redirected"), "hook stdout not redirected: {stdout}");
+    assert!(
+        stdout.contains("redirected"),
+        "hook stdout not redirected: {stdout}"
+    );
 }
 
 fn t_seccomp_blocks_syscall() {
@@ -1202,10 +1269,9 @@ fn t_seccomp_blocks_syscall() {
     unsafe {
         sys::waitpid(pid, &mut st, 0);
     }
-    assert_eq!(
-        sys::wexitstatus(st),
-        0,
-        "seccomp filter did not block getpid with EPERM"
+    assert!(
+        sys::wifexited(st) && sys::wexitstatus(st) == 0,
+        "seccomp filter did not block getpid with EPERM (status={st})"
     );
 }
 
@@ -1215,12 +1281,22 @@ fn t_seccomp_allow_overrides_default_deny() {
     let sec = Seccomp {
         default_action: "SCMP_ACT_ERRNO".to_owned(),
         default_errno: Some(sys::EPERM as u32),
-        syscalls: vec![SeccompSyscall {
-            names: vec!["getpid".to_owned()],
-            action: "SCMP_ACT_ALLOW".to_owned(),
-            args: Vec::new(),
-            ..SeccompSyscall::default()
-        }],
+        syscalls: vec![
+            SeccompSyscall {
+                names: vec!["getpid".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                args: Vec::new(),
+                ..SeccompSyscall::default()
+            },
+            // The probe's result must be observable through `_exit`; without
+            // these, a correct default-deny filter kills the test child before
+            // it can report whether getpid was allowed.
+            SeccompSyscall {
+                names: vec!["exit".to_owned(), "exit_group".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            },
+        ],
         ..Seccomp::default()
     };
     let prog = crage::seccomp::compile(&sec, false).unwrap();
@@ -1237,10 +1313,9 @@ fn t_seccomp_allow_overrides_default_deny() {
     unsafe {
         sys::waitpid(pid, &mut st, 0);
     }
-    assert_eq!(
-        sys::wexitstatus(st),
-        0,
-        "per-syscall ALLOW did not override the default deny"
+    assert!(
+        sys::wifexited(st) && sys::wexitstatus(st) == 0,
+        "per-syscall ALLOW did not override the default deny (status={st})"
     );
 }
 
@@ -1273,10 +1348,9 @@ fn t_seccomp_errno_ret_respected() {
     unsafe {
         sys::waitpid(pid, &mut st, 0);
     }
-    assert_eq!(
-        sys::wexitstatus(st),
-        0,
-        "seccomp errnoRet was not respected"
+    assert!(
+        sys::wifexited(st) && sys::wexitstatus(st) == 0,
+        "seccomp errnoRet was not respected (status={st})"
     );
 }
 
@@ -1344,11 +1418,98 @@ fn t_seccomp_arg_filters() {
     unsafe {
         sys::waitpid(pid, &mut st, 0);
     }
-    assert_eq!(
-        sys::wexitstatus(st),
-        0,
-        "seccomp argument filters were not enforced (exit code = which probe failed)"
+    assert!(
+        sys::wifexited(st) && sys::wexitstatus(st) == 0,
+        "seccomp argument filters were not enforced (status={st})"
     );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn t_seccomp_native_ipc_argument_filter_is_enforced() {
+    use crage::config::{Seccomp, SeccompArg, SeccompSyscall};
+
+    // x86_64's direct `semget(key, nsems, semflg)` syscall.  This is not the
+    // i386 `ipc` multiplexer covered by the separate i386 fixture.
+    const SYS_SEMGET: i64 = 64;
+    const EACCES: i32 = 13;
+    const EINVAL: i32 = 22;
+    const ENOSYS: i32 = 38;
+    const EPERM: i32 = 1;
+
+    // IPC_PRIVATE with a negative nsems has no side effect and Linux rejects
+    // it with EINVAL.  Establish that baseline before adding our filter.  A
+    // disabled SysV-IPC implementation or an outer sandbox denial cannot
+    // demonstrate the allowed branch, so report that genuine limitation.
+    let baseline = unsafe { sys::syscall(SYS_SEMGET, 0i64, -1i64, 0i64) };
+    let baseline_errno = sys::errno();
+    if baseline == -1 && matches!(baseline_errno, ENOSYS | EPERM | EACCES) {
+        eprintln!(
+            "skip native IPC seccomp probe: direct semget unavailable or blocked by the environment (errno={baseline_errno})"
+        );
+        return;
+    }
+    assert!(
+        baseline == -1 && baseline_errno == EINVAL,
+        "native semget baseline is not the expected EINVAL (result={baseline}, errno={baseline_errno})"
+    );
+
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        syscalls: vec![SeccompSyscall {
+            names: vec!["semget".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(EACCES as u32),
+            // Reject only nsems == 0.  The allowed probe below uses -1, which
+            // must reach the kernel and retain its baseline EINVAL result.
+            args: vec![SeccompArg {
+                index: 1,
+                value: 0,
+                value_two: 0,
+                op: "SCMP_CMP_EQ".to_owned(),
+            }],
+        }],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let flags = crage::seccomp::flags_from_spec(&[]).unwrap();
+    let pid = unsafe { sys::fork() };
+    assert!(pid >= 0, "fork native IPC seccomp probe");
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, flags).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+
+        // Mismatched condition: the native syscall must run and return the
+        // kernel's baseline EINVAL rather than the filter's EACCES.
+        let allowed = unsafe { sys::syscall(SYS_SEMGET, 0i64, -1i64, 0i64) };
+        if !(allowed == -1 && sys::errno() == EINVAL) {
+            unsafe { sys::_exit(1) }
+        }
+
+        // Matching condition: the filter must intercept it before the kernel
+        // observes the otherwise-invalid call.
+        let denied = unsafe { sys::syscall(SYS_SEMGET, 0i64, 0i64, 0i64) };
+        unsafe {
+            sys::_exit(if denied == -1 && sys::errno() == EACCES {
+                0
+            } else {
+                2
+            })
+        }
+    }
+    let mut status = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut status, 0);
+    }
+    assert!(
+        sys::wifexited(status) && sys::wexitstatus(status) == 0,
+        "native IPC semget argument condition was not enforced (status={status})"
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn t_seccomp_native_ipc_argument_filter_is_enforced() {
+    eprintln!("skip native IPC seccomp probe: implemented for x86_64 direct semget only");
 }
 
 fn t_seccomp_ne_filter_is_enforced() {
@@ -1387,17 +1548,20 @@ fn t_seccomp_ne_filter_is_enforced() {
         }
         let r = unsafe { sys::kill(0x1234_568, 0) };
         unsafe {
-            sys::_exit(if r == -1 && sys::errno() == EACCES { 0 } else { 2 })
+            sys::_exit(if r == -1 && sys::errno() == EACCES {
+                0
+            } else {
+                2
+            })
         }
     }
     let mut st = 0i32;
     unsafe {
         sys::waitpid(pid, &mut st, 0);
     }
-    assert_eq!(
-        sys::wexitstatus(st),
-        0,
-        "SCMP_CMP_NE was not enforced by the live kernel"
+    assert!(
+        sys::wifexited(st) && sys::wexitstatus(st) == 0,
+        "SCMP_CMP_NE was not enforced by the live kernel (status={st})"
     );
 }
 
@@ -1422,27 +1586,22 @@ fn t_seccomp_blocks_previously_unmapped_syscall() {
         }
         // An unfiltered openat2 with a null pathname would reach the kernel and
         // fail with EFAULT.  EACCES proves the generated filter matched first.
-        let r = unsafe {
-            sys::syscall(
-                sys::SYS_OPENAT2,
-                sys::AT_FDCWD as i64,
-                0i64,
-                0i64,
-                0i64,
-            )
-        };
+        let r = unsafe { sys::syscall(sys::SYS_OPENAT2, sys::AT_FDCWD as i64, 0i64, 0i64, 0i64) };
         unsafe {
-            sys::_exit(if r == -1 && sys::errno() == EACCES { 0 } else { 1 })
+            sys::_exit(if r == -1 && sys::errno() == EACCES {
+                0
+            } else {
+                1
+            })
         }
     }
     let mut st = 0i32;
     unsafe {
         sys::waitpid(pid, &mut st, 0);
     }
-    assert_eq!(
-        sys::wexitstatus(st),
-        0,
-        "known syscall openat2 was not blocked by its deny rule"
+    assert!(
+        sys::wifexited(st) && sys::wexitstatus(st) == 0,
+        "known syscall openat2 was not blocked by its deny rule (status={st})"
     );
 }
 
@@ -1503,7 +1662,11 @@ fn t_seccomp_x32_is_killed_unless_selected() {
         }
         let r = unsafe { sys::syscall(X32_GETPID) };
         unsafe {
-            sys::_exit(if r == -1 && sys::errno() == EACCES { 0 } else { 2 })
+            sys::_exit(if r == -1 && sys::errno() == EACCES {
+                0
+            } else {
+                2
+            })
         }
     }
     let mut status = 0i32;
@@ -1522,11 +1685,17 @@ fn t_seccomp_x32_is_killed_unless_selected() {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn build_i386_seccomp_probe(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/i386_seccomp_probe.S");
-    let object = dir.join("i386-seccomp-probe.o");
-    let probe = dir.join("i386-seccomp-probe");
+fn build_i386_seccomp_probe(
+    dir: &std::path::Path,
+    fixture: &str,
+    expected_unfiltered_exit: i32,
+) -> Option<std::path::PathBuf> {
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/i386_seccomp_probe.S");
+    let source = source.with_file_name(fixture);
+    let stem = fixture.strip_suffix(".S").unwrap_or(fixture);
+    let object = dir.join(format!("{stem}.o"));
+    let probe = dir.join(stem);
     let assembled = match std::process::Command::new("as")
         .args(["--32", "-o"])
         .arg(&object)
@@ -1535,12 +1704,12 @@ fn build_i386_seccomp_probe(dir: &std::path::Path) -> Option<std::path::PathBuf>
     {
         Ok(status) => status.success(),
         Err(error) => {
-            eprintln!("skip i386 seccomp probe: cannot run assembler: {error}");
+            eprintln!("skip i386 seccomp fixture `{fixture}`: cannot run assembler: {error}");
             return None;
         }
     };
     if !assembled {
-        eprintln!("skip i386 seccomp probe: assembler rejected the fixture");
+        eprintln!("skip i386 seccomp fixture `{fixture}`: assembler rejected the fixture");
         return None;
     }
     let linked = match std::process::Command::new("ld")
@@ -1551,24 +1720,24 @@ fn build_i386_seccomp_probe(dir: &std::path::Path) -> Option<std::path::PathBuf>
     {
         Ok(status) => status.success(),
         Err(error) => {
-            eprintln!("skip i386 seccomp probe: cannot run linker: {error}");
+            eprintln!("skip i386 seccomp fixture `{fixture}`: cannot run linker: {error}");
             return None;
         }
     };
     if !linked {
-        eprintln!("skip i386 seccomp probe: linker rejected the fixture");
+        eprintln!("skip i386 seccomp fixture `{fixture}`: linker rejected the fixture");
         return None;
     }
     match std::process::Command::new(&probe).status() {
-        Ok(status) if status.code() == Some(2) => Some(probe),
+        Ok(status) if status.code() == Some(expected_unfiltered_exit) => Some(probe),
         Ok(status) => {
             eprintln!(
-                "skip i386 seccomp probe: host cannot execute the unfiltered i386 fixture (status={status})"
+                "skip i386 seccomp fixture `{fixture}`: host cannot execute the unfiltered fixture as expected (status={status})"
             );
             None
         }
         Err(error) => {
-            eprintln!("skip i386 seccomp probe: cannot execute fixture: {error}");
+            eprintln!("skip i386 seccomp fixture `{fixture}`: cannot execute fixture: {error}");
             None
         }
     }
@@ -1580,7 +1749,7 @@ fn t_seccomp_i386_profile_is_enforced() {
     use std::os::unix::ffi::OsStrExt;
 
     let td = TempDir::new("seccomp-i386");
-    let Some(probe) = build_i386_seccomp_probe(td.path()) else {
+    let Some(probe) = build_i386_seccomp_probe(td.path(), "i386_seccomp_probe.S", 2) else {
         return;
     };
     let path = std::ffi::CString::new(probe.as_os_str().as_bytes()).unwrap();
@@ -1648,11 +1817,180 @@ fn t_seccomp_i386_profile_is_enforced() {
         sys::wifexited(status) && sys::wexitstatus(status) == 0,
         "i386 socketcall(SYS_SOCKET) was not blocked with EACCES (status={status})"
     );
+
+    // The inverse profile must allow only socketcall(SYS_SOCKET=1). The fixture
+    // exits 2 when its socket call reaches the kernel; that distinguishes this
+    // from the preceding default-ALLOW deny case, where it exits 0 on EACCES.
+    let sec = Seccomp {
+        default_action: "SCMP_ACT_ERRNO".to_owned(),
+        default_errno: Some(1),
+        architectures: vec!["SCMP_ARCH_X86".to_owned()],
+        syscalls: vec![
+            SeccompSyscall {
+                names: vec!["socket".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            },
+            // Permit the x86_64 parent to exec the i386 fixture and the
+            // fixture itself to exit after its socketcall result.
+            SeccompSyscall {
+                names: vec![
+                    "execve".to_owned(),
+                    "exit".to_owned(),
+                    "exit_group".to_owned(),
+                ],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            },
+        ],
+        ..Seccomp::default()
+    };
+    let prog = crage::seccomp::compile(&sec, false).unwrap();
+    let pid = unsafe { sys::fork() };
+    assert!(pid >= 0, "fork selected i386 socketcall allow probe");
+    if pid == 0 {
+        if crage::seccomp::apply(&prog, flags).is_err() {
+            unsafe { sys::_exit(101) }
+        }
+        unsafe {
+            sys::execve(path.as_ptr(), argv.as_ptr(), std::ptr::null());
+            sys::_exit(102)
+        }
+    }
+    let mut status = 0i32;
+    unsafe {
+        sys::waitpid(pid, &mut status, 0);
+    }
+    assert!(
+        sys::wifexited(status) && sys::wexitstatus(status) == 2,
+        "selected i386 socketcall(SYS_SOCKET) was not allowed (status={status})"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn t_seccomp_i386_ipc_selectors_are_enforced() {
+    use crage::config::{Seccomp, SeccompSyscall};
+    use std::os::unix::ffi::OsStrExt;
+
+    let td = TempDir::new("seccomp-i386-ipc");
+    let Some(probe) = build_i386_seccomp_probe(td.path(), "i386_ipc_seccomp_probe.S", 22) else {
+        return;
+    };
+    let path = std::ffi::CString::new(probe.as_os_str().as_bytes()).unwrap();
+    let argv = [path.as_ptr(), std::ptr::null()];
+    let flags = crage::seccomp::flags_from_spec(&[]).unwrap();
+    let run = |sec: &Seccomp| -> i32 {
+        let prog = crage::seccomp::compile(sec, false).unwrap();
+        let pid = unsafe { sys::fork() };
+        assert!(pid >= 0, "fork i386 IPC seccomp probe");
+        if pid == 0 {
+            if crage::seccomp::apply(&prog, flags).is_err() {
+                unsafe { sys::_exit(101) }
+            }
+            unsafe {
+                sys::execve(path.as_ptr(), argv.as_ptr(), std::ptr::null());
+                sys::_exit(102)
+            }
+        }
+        let mut status = 0i32;
+        unsafe {
+            sys::waitpid(pid, &mut status, 0);
+        }
+        assert!(
+            sys::wifexited(status),
+            "i386 IPC probe did not exit normally (status={status})"
+        );
+        sys::wexitstatus(status)
+    };
+
+    // The fixture invokes unversioned, version 1, and IPC_64-versioned SEMGET.
+    // All must receive EACCES under default ALLOW plus a semget deny rule.
+    let deny = Seccomp {
+        default_action: "SCMP_ACT_ALLOW".to_owned(),
+        architectures: vec!["SCMP_ARCH_X86".to_owned()],
+        syscalls: vec![SeccompSyscall {
+            names: vec!["semget".to_owned()],
+            action: "SCMP_ACT_ERRNO".to_owned(),
+            errno: Some(13),
+            ..SeccompSyscall::default()
+        }],
+        ..Seccomp::default()
+    };
+    assert_eq!(
+        run(&deny),
+        13,
+        "versioned i386 ipc(SEMGET) bypassed the default-ALLOW deny rule"
+    );
+
+    // Conversely, the same selector must reach the kernel under default DENY
+    // when semget is explicitly allowed. The fixture reports kernel EINVAL as
+    // exit 22 for its deliberately invalid semget arguments.
+    let allow = Seccomp {
+        default_action: "SCMP_ACT_ERRNO".to_owned(),
+        default_errno: Some(13),
+        architectures: vec!["SCMP_ARCH_X86".to_owned()],
+        syscalls: vec![
+            SeccompSyscall {
+                names: vec!["semget".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            },
+            SeccompSyscall {
+                names: vec![
+                    "execve".to_owned(),
+                    "exit".to_owned(),
+                    "exit_group".to_owned(),
+                ],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            },
+        ],
+        ..Seccomp::default()
+    };
+    assert_eq!(
+        run(&allow),
+        22,
+        "versioned i386 ipc(SEMGET) was not allowed under default DENY"
+    );
+
+    // A different IPC selector is not covered by the semget allow rule.
+    let unrelated = Seccomp {
+        default_action: "SCMP_ACT_ERRNO".to_owned(),
+        default_errno: Some(13),
+        architectures: vec!["SCMP_ARCH_X86".to_owned()],
+        syscalls: vec![
+            SeccompSyscall {
+                names: vec!["semop".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            },
+            SeccompSyscall {
+                names: vec![
+                    "execve".to_owned(),
+                    "exit".to_owned(),
+                    "exit_group".to_owned(),
+                ],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            },
+        ],
+        ..Seccomp::default()
+    };
+    assert_eq!(
+        run(&unrelated),
+        13,
+        "unrelated i386 IPC selector was allowed by semop's rule"
+    );
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 fn t_seccomp_i386_profile_is_enforced() {
     eprintln!("skip i386 seccomp probe: only applicable to x86_64");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn t_seccomp_i386_ipc_selectors_are_enforced() {
+    eprintln!("skip i386 IPC seccomp probe: only applicable to x86_64");
 }
 
 fn open_host_pty_master() -> i32 {
@@ -1700,7 +2038,7 @@ fn t_systemd_transient_scope() {
         eprintln!("skip: no D-Bus session bus (systemd user manager unavailable)");
         return;
     }
-    use crage::systemd::{scope_and_slice, SystemdManager, PVal};
+    use crage::systemd::{scope_and_slice, PVal, SystemdManager};
 
     let mut child = std::process::Command::new("/bin/busybox")
         .args(["sleep", "30"])
@@ -1876,10 +2214,12 @@ fn main() {
         t_seccomp_allow_overrides_default_deny,
         t_seccomp_errno_ret_respected,
         t_seccomp_arg_filters,
+        t_seccomp_native_ipc_argument_filter_is_enforced,
         t_seccomp_ne_filter_is_enforced,
         t_seccomp_blocks_previously_unmapped_syscall,
         t_seccomp_x32_is_killed_unless_selected,
         t_seccomp_i386_profile_is_enforced,
+        t_seccomp_i386_ipc_selectors_are_enforced,
         t_terminal_winsize_copy,
         t_systemd_transient_scope,
         t_fd_fallback_closes_sparse_high_fds,
