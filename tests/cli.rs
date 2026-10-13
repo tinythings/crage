@@ -1362,6 +1362,92 @@ fn exec_pid_file_payload_exit_status() {
     let _ = run(&["--root", root, "delete", "-f", "pe1"]);
 }
 
+/// CB-B008: the exec runtime must directly reap the reparented payload so its
+/// inherited stdio closes and the caller's exec session completes.
+#[test]
+fn exec_pid_file_reparents_payload_and_completes_session() {
+    let Some(b) = busybox_bundle_ns(
+        "execsession",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "ps1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","sleep","30"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let pid_file = b._dir.path().join("exec.pid");
+    let child = Command::new(env!("CARGO_BIN_EXE_crage"))
+        .args([
+            "--root",
+            root,
+            "exec",
+            "--process",
+            spec.to_str().unwrap(),
+            "--pid-file",
+            pid_file.to_str().unwrap(),
+            "ps1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn crage exec");
+    let runtime_pid = child.id() as i32;
+
+    let mut payload_pid = None;
+    for _ in 0..500 {
+        if let Ok(content) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = content.parse::<i32>() {
+                payload_pid = Some(pid);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let payload_pid = payload_pid.expect("pid file was published");
+    let status =
+        std::fs::read_to_string(format!("/proc/{payload_pid}/status")).expect("payload status");
+    let ppid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:\t"))
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    assert_eq!(ppid, Some(runtime_pid), "payload status: {status}");
+
+    // A direct runtime wait reaps the payload and closes the command's stdout
+    // and stderr pipes, so `wait_with_output` must complete promptly.
+    unsafe { sys::kill(payload_pid, sys::SIGKILL) };
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sent.send(child.wait_with_output());
+    });
+    let out = received
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("exec session did not complete")
+        .expect("wait for exec session");
+    assert!(
+        !out.status.success(),
+        "killed payload must fail the exec session: {:?}",
+        out.status.code()
+    );
+    assert!(out.stdout.is_empty(), "unexpected stdout: {:?}", out.stdout);
+
+    let _ = run(&["--root", root, "kill", "ps1"]);
+    let _ = run(&["--root", root, "delete", "-f", "ps1"]);
+}
+
 /// CB-B008: a pre-exec setup failure must never publish a pid file.
 #[test]
 fn exec_pid_file_setup_failure_leaves_no_file() {
