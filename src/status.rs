@@ -348,6 +348,57 @@ pub fn write_pid_file(path: &Path, pid: i32) -> Result<()> {
     })
 }
 
+/// Write `pid` atomically (temporary file + `rename`, mode 0700).
+///
+/// `exec --pid-file` is read by containerd-shim-runc-v2, which must never
+/// observe an empty or partial pid file: the target is published only by the
+/// final `rename`, and the temporary file is removed on any failure.
+pub fn write_pid_file_atomic(path: &Path, pid: i32) -> Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let Some(name) = path.file_name() else {
+        return Err(CrageError::new(
+            0,
+            format!("invalid pid file path `{}`", path.display()),
+        ));
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    let tmp = parent.join(tmp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&tmp)
+        .map_err(|e| {
+            CrageError::new(
+                e.raw_os_error().unwrap_or(0),
+                format!("cannot open pid file `{}`", tmp.display()),
+            )
+        })?;
+    let result = file
+        .write_all(pid.to_string().as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CrageError::new(
+            e.raw_os_error().unwrap_or(0),
+            format!("cannot write pid file `{}`", tmp.display()),
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CrageError::new(
+            e.raw_os_error().unwrap_or(0),
+            format!("cannot publish pid file `{}`", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 fn to_cstring(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| CrageError::new(0, format!("path contains NUL: `{}`", path.display())))
@@ -550,6 +601,33 @@ mod tests {
         let path = tmp.path().join("demo.pid");
         write_pid_file(&path, 31337).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "31337");
+    }
+
+    #[test]
+    fn write_pid_file_atomic_publishes_complete_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new();
+        let path = tmp.path().join("exec.pid");
+        write_pid_file_atomic(&path, 4242).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "pid file mode");
+        assert!(
+            !tmp.path().join(".exec.pid").exists(),
+            "temporary pid file left behind"
+        );
+
+        // A later exec must atomically replace the previous pid.
+        write_pid_file_atomic(&path, 7).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "7");
+
+        // Failure before publication must create neither the target nor a
+        // temporary file.
+        let missing = tmp.path().join("missing/exec.pid");
+        let err = write_pid_file_atomic(&missing, 1).unwrap_err();
+        assert!(err.to_string().contains("pid file"), "{err}");
+        assert!(!missing.exists());
     }
 
     #[test]
