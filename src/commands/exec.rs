@@ -45,7 +45,13 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
         process.env = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     }
 
-    let ctx = lifecycle::simple_context(global, id);
+    let mut ctx = lifecycle::simple_context(global, id);
+    // `--pid-file` is the OCI exec pid contract used by
+    // containerd-shim-runc-v2: the host-visible pid of the exec payload is
+    // published only after the `execve` success gate (`lifecycle.md` §7.8).
+    ctx.pid_file = scanned
+        .value("pid-file")
+        .map(std::path::PathBuf::from);
     let result = match config.as_ref() {
         Some(config) => container::exec(&ctx, config, &process),
         // No persisted config (corrupt/missing): exec cannot know which
