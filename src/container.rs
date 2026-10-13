@@ -1056,31 +1056,56 @@ pub fn exec(
         skip_idmap_helpers: false,
     };
 
-    // Error pipe: the child reports the failing `setns` (errno) so the CLI can
-    // print a diagnostic instead of a silent 255.
-    let pipe_fds = set_cloexec_pipe()?;
-    let (err_read, err_write) = (pipe_fds[0], pipe_fds[1]);
+    // Error pipe: the child reports setup/`execve` failures (errno + stage) so
+    // the CLI can print a diagnostic instead of a silent 255. It also carries
+    // the `execve` success gate: the write end is `FD_CLOEXEC`, so EOF with no
+    // record means the payload `execve` succeeded.
+    let (err_read, err_write) = {
+        let fds = set_cloexec_pipe()?;
+        (fds[0], fds[1])
+    };
+    // Readiness pipe: the grandchild signals successful pre-exec setup (chdir,
+    // groups, credentials). It is NOT an `execve` guarantee. A grandchild that
+    // dies early closes the write end, so the intermediate's blocking read
+    // gets EOF instead of hanging.
+    let (ready_read, ready_write) = {
+        let fds = set_cloexec_pipe()?;
+        (fds[0], fds[1])
+    };
+    // Pid pipe: the intermediate forwards the payload's host-visible pid (the
+    // fork return value in the caller's pid namespace). EOF means setup never
+    // completed, so no pid may be published.
+    let (pid_read, pid_write) = {
+        let fds = set_cloexec_pipe()?;
+        (fds[0], fds[1])
+    };
 
     // SAFETY: single-threaded caller.
     let pid = unsafe { sys::fork() };
     if pid < 0 {
         unsafe {
-            sys::close(err_read);
-            sys::close(err_write);
+            for fd in [err_read, err_write, ready_read, ready_write, pid_read, pid_write] {
+                sys::close(fd);
+            }
         }
         return Err(CrageError::new(sys::errno(), "fork"));
     }
     if pid == 0 {
-        unsafe { sys::close(err_read) };
+        unsafe {
+            sys::close(err_read);
+            sys::close(pid_read);
+        }
         // Child: drop inherited host descriptors before entering the container
         // namespaces, keeping only the namespace descriptors used by the
-        // `setns` calls below and the error pipe write end (both are
-        // `O_CLOEXEC` and are released at the payload `execve`). This prevents
-        // host descriptors from leaking into an `exec`-ed process.
-        let mut keep = [0i32; 17];
+        // `setns` calls below plus the pipe ends needed by the intermediate and
+        // grandchild (readiness, pid, error). All are `O_CLOEXEC` and are
+        // released at `execve` or on exit.
+        let mut keep = [0i32; 24];
         let mut n = 0usize;
-        keep[n] = err_write;
-        n += 1;
+        for fd in [err_write, ready_read, ready_write, pid_write] {
+            keep[n] = fd;
+            n += 1;
+        }
         for (_, _, file) in &ns {
             if n < keep.len() {
                 keep[n] = file.as_raw_fd();
@@ -1109,18 +1134,48 @@ pub fn exec(
             unsafe { sys::_exit(255) }
         }
         if inner != 0 {
-            // Intermediate: wait for the exec'd process, propagate its code.
-            let mut s = 0i32;
-            // SAFETY: waiting on our own child.
+            // Intermediate: wait for pre-exec readiness, then forward the
+            // payload's host-visible pid. Closing `err_write` here is what lets
+            // the parent interpret EOF as the `execve` gate; a grandchild that
+            // dies before signaling closes the readiness pipe instead.
             unsafe {
-                sys::waitpid(inner, &mut s, 0);
+                sys::close(ready_write);
+            }
+            let mut byte = [0u8; 1];
+            let ready = read_blocking(ready_read, &mut byte) == Some(1);
+            unsafe {
+                sys::close(ready_read);
+            }
+            if ready {
+                let _ = write_all(pid_write, &inner.to_le_bytes());
+            }
+            unsafe {
+                sys::close(pid_write);
+                sys::close(err_write);
+            }
+            let mut s = 0i32;
+            loop {
+                // SAFETY: waiting on our own child.
+                let r = unsafe { sys::waitpid(inner, &mut s, 0) };
+                if r == inner {
+                    break;
+                }
+                if r < 0 && sys::errno() == sys::EINTR {
+                    continue;
+                }
+                break;
             }
             let code = crate::signals::exit_code(s);
             // SAFETY: exit the intermediate with the payload's code.
             unsafe { sys::_exit(code) }
         }
-        // Grandchild: apply the exec process's security context, then run the
-        // command. Errors are reported on the exec error pipe (errno + stage).
+        // Grandchild: apply the exec process's security context, signal
+        // pre-exec readiness, then run the command. Every failure is reported
+        // on the error pipe; the readiness byte is not an `execve` guarantee.
+        unsafe {
+            sys::close(ready_read);
+            sys::close(pid_write);
+        }
         if unsafe { sys::chdir(cwd.as_ptr()) } < 0 {
             let _ = report_exec_failure(err_write, sys::errno(), b"chdir", 0);
             unsafe { sys::_exit(255) }
@@ -1133,16 +1188,62 @@ pub fn exec(
             let _ = report_exec_failure(err_write, e.errno, e.msg.as_bytes(), 0);
             unsafe { sys::_exit(255) }
         }
-        // SAFETY: valid COW strings; exec replaces the image.
+        if write_all(ready_write, &[0]) != 1 {
+            let _ = report_exec_failure(err_write, sys::errno(), b"ready", 0);
+            unsafe { sys::_exit(255) }
+        }
+        unsafe {
+            sys::close(ready_write);
+        }
+        // SAFETY: valid COW strings; on success `execve` replaces the image and
+        // closes the CLOEXEC error pipe, which is the parent's success gate.
         unsafe {
             sys::execve(exec.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            let errno = sys::errno();
+            let _ = report_exec_failure(err_write, errno, b"execve", 0);
             sys::_exit(127)
         }
     }
-    // Parent: keep the read end, drop the write end so `read` sees EOF when the
-    // child exits without reporting.
-    unsafe { sys::close(err_write) };
+    // Parent: drop the child-only ends so the reads below see EOF at the right
+    // moments (`err_write` closes on `execve` via `FD_CLOEXEC`).
+    unsafe {
+        for fd in [err_write, ready_read, ready_write, pid_write] {
+            sys::close(fd);
+        }
+    }
 
+    // The parent must not block on the payload's lifetime before publishing the
+    // pid file, so read both signals first: the pid message (setup completed)
+    // and the failure record / EOF (the execve gate).
+    let payload = read_pid_message(pid_read);
+    unsafe { sys::close(pid_read) };
+    let failure = read_exec_failure_blocking(err_read);
+    unsafe { sys::close(err_read) };
+
+    // Publish only after the execve gate: a pid message plus no failure record
+    // (EOF from the CLOEXEC write end) is confirmed successful execution.
+    // Setup and `execve` failures never produce a pid file.
+    let publish_error = match (&failure, payload) {
+        (None, Some(payload_pid)) => match &ctx.pid_file {
+            Some(path) => match status::write_pid_file_atomic(path, payload_pid) {
+                Ok(()) => None,
+                Err(e) => {
+                    // Abort the just-started payload: a runtime must not leave
+                    // an unmanaged process when its pid file cannot be
+                    // published.
+                    unsafe {
+                        sys::kill(payload_pid, sys::SIGKILL);
+                    }
+                    Some(e)
+                }
+            },
+            None => None,
+        },
+        _ => None,
+    };
+
+    // Reap the intermediate (it exits after the payload, after a failed setup,
+    // or after the aborted payload was killed).
     let mut status = 0i32;
     loop {
         // SAFETY: waiting on our own child (the intermediate).
@@ -1153,16 +1254,23 @@ pub fn exec(
         if r < 0 && sys::errno() == sys::EINTR {
             continue;
         }
-        unsafe { sys::close(err_read) };
         return Err(CrageError::new(sys::errno(), "waitpid"));
     }
-    let errno = read_exec_failure(err_read);
-    unsafe { sys::close(err_read) };
-    if let Some((errno, what, ns_flag)) = errno {
+
+    if let Some((errno, what, ns_flag)) = failure {
         let stage = if ns_flag != 0 { "join" } else { "setup" };
         return Err(CrageError::new(
             errno,
             format!("exec: {stage} `{what}` failed"),
+        ));
+    }
+    if let Some(e) = publish_error {
+        return Err(e);
+    }
+    if payload.is_none() {
+        return Err(CrageError::new(
+            0,
+            "exec child exited before completing setup",
         ));
     }
     Ok(sys::wexitstatus(status))
@@ -1183,8 +1291,9 @@ fn ns_flag_config(typ: &str) -> i32 {
     }
 }
 
-/// Create a pipe with `FD_CLOEXEC` on both ends and `O_NONBLOCK` on the read
-/// end (the parent drains it after the child exits; it must never block).
+/// Create a pipe with `FD_CLOEXEC` on both ends. Reads block; every read in
+/// the exec path terminates because all write-end holders close the fd, exec
+/// (`FD_CLOEXEC`), or die.
 fn set_cloexec_pipe() -> Result<[i32; 2]> {
     let mut fds = [0i32; 2];
     // SAFETY: valid out pointer.
@@ -1200,18 +1309,12 @@ fn set_cloexec_pipe() -> Result<[i32; 2]> {
             break;
         }
     }
-    if fail_errno == 0 {
-        // SAFETY: `fcntl(F_SETFL)` on the read end of a pipe we own.
-        if unsafe { sys::fcntl(fds[0], sys::F_SETFL, sys::O_NONBLOCK) } < 0 {
-            fail_errno = sys::errno();
-        }
-    }
     if fail_errno != 0 {
         unsafe {
             sys::close(fds[0]);
             sys::close(fds[1]);
         }
-        return Err(CrageError::new(fail_errno, "fcntl on exec error pipe"));
+        return Err(CrageError::new(fail_errno, "fcntl on exec pipe"));
     }
     Ok(fds)
 }
@@ -1256,30 +1359,50 @@ fn write_all(fd: i32, buf: &[u8]) -> isize {
     off as isize
 }
 
-/// Parent side: read the failure record, if any. Non-blocking; returns after
-/// the first `EAGAIN` or `EOF`. The last field is the namespace flag passed by
-/// the child (`0` for setup stages).
-fn read_exec_failure(fd: i32) -> Option<(i32, String, i32)> {
-    let mut buf = [0u8; 300];
-    let mut len = 0usize;
+/// Blocking raw read into `buf`; loops on `EINTR`. Returns `Some(0)` on EOF
+/// (all write ends closed) and `None` on any other error.
+fn read_blocking(fd: i32, buf: &mut [u8]) -> Option<usize> {
     loop {
+        // SAFETY: `buf` is a valid writable buffer.
         let n = unsafe {
             sys::read(
                 fd,
-                buf[len..].as_mut_ptr() as *mut core::ffi::c_void,
-                buf.len() - len,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len(),
             )
         };
-        if n < 0 {
-            if sys::errno() == sys::EINTR {
-                continue;
-            }
-            break;
+        if n >= 0 {
+            return Some(n as usize);
         }
-        if n == 0 {
-            break;
+        if sys::errno() == sys::EINTR {
+            continue;
         }
-        len += n as usize;
+        return None;
+    }
+}
+
+/// Parent side: block until the intermediate forwards the payload pid or the
+/// pid pipe closes (`None`: setup never completed).
+fn read_pid_message(fd: i32) -> Option<i32> {
+    let mut buf = [0u8; 4];
+    let mut off = 0usize;
+    while off < buf.len() {
+        match read_blocking(fd, &mut buf[off..]) {
+            Some(0) | None => return None,
+            Some(n) => off += n,
+        }
+    }
+    Some(i32::from_le_bytes(buf))
+}
+
+/// Parent side: block until a complete failure record arrives or the error
+/// pipe reaches EOF. EOF with no record is the `execve` success gate: the
+/// grandchild's `FD_CLOEXEC` write end closed when the payload image replaced
+/// it. The last record field is the namespace flag (`0` for setup stages).
+fn read_exec_failure_blocking(fd: i32) -> Option<(i32, String, i32)> {
+    let mut buf = [0u8; 300];
+    let mut len = 0usize;
+    loop {
         if len >= 8 {
             let text_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
             if len >= 8 + text_len + 4 {
@@ -1288,6 +1411,10 @@ fn read_exec_failure(fd: i32) -> Option<(i32, String, i32)> {
         }
         if len >= buf.len() {
             break;
+        }
+        match read_blocking(fd, &mut buf[len..]) {
+            Some(0) | None => break,
+            Some(n) => len += n,
         }
     }
     if len < 12 {
