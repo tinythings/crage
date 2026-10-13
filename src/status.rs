@@ -53,13 +53,13 @@ impl Status {
             "\"process-start-time\": {}",
             self.process_start_time
         ));
-        fields.push(format!("\"cgroup-path\": {}", json::quote(&self.cgroup_path)));
+        fields.push(format!(
+            "\"cgroup-path\": {}",
+            json::quote(&self.cgroup_path)
+        ));
         fields.push(format!("\"scope\": {}", json::quote(&self.scope)));
         fields.push(format!("\"rootfs\": {}", json::quote(&self.rootfs)));
-        fields.push(format!(
-            "\"systemd-cgroup\": {}",
-            self.systemd_cgroup
-        ));
+        fields.push(format!("\"systemd-cgroup\": {}", self.systemd_cgroup));
         fields.push(format!("\"bundle\": {}", json::quote(&self.bundle)));
         fields.push(format!("\"created\": {}", json::quote(&self.created)));
         if let Some(owner) = &self.owner {
@@ -67,10 +67,7 @@ impl Status {
         }
         fields.push(format!("\"detached\": {}", self.detached));
         if let Some(ext) = &self.external_descriptors {
-            fields.push(format!(
-                "\"external_descriptors\": {}",
-                json::quote(ext)
-            ));
+            fields.push(format!("\"external_descriptors\": {}", json::quote(ext)));
         }
         let body = fields
             .iter()
@@ -140,14 +137,18 @@ fn required_int(value: &JsonValue, key: &str, source: &str) -> Result<i64> {
 fn required_str(value: &JsonValue, key: &str, source: &str) -> Result<String> {
     match value.get(key) {
         None => Err(CrageError::new(0, format!("`{key}` missing in `{source}`"))),
-        Some(v) => v.as_str().map(str::to_owned).ok_or_else(|| {
-            CrageError::new(0, format!("`{key}` is not a string in `{source}`"))
-        }),
+        Some(v) => v
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| CrageError::new(0, format!("`{key}` is not a string in `{source}`"))),
     }
 }
 
 fn optional_str(value: &JsonValue, key: &str) -> Option<String> {
-    value.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+    value
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
 }
 
 /// Select the run directory: `--root`, else `$XDG_RUNTIME_DIR/crage`, else
@@ -190,10 +191,7 @@ pub fn validate_id(id: &str) -> Result<()> {
         return Err(CrageError::new(0, "empty container ID"));
     }
     if id.starts_with('.') {
-        return Err(CrageError::new(
-            0,
-            format!("invalid container ID `{id}`"),
-        ));
+        return Err(CrageError::new(0, format!("invalid container ID `{id}`")));
     }
     for c in id.chars() {
         if !(c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-')) {
@@ -236,17 +234,13 @@ pub fn write_status(run_dir: &Path, id: &str, status: &Status) -> Result<()> {
         .truncate(true)
         .mode(0o700)
         .open(&tmp)
-        .map_err(|e| {
-            CrageError::new(e.raw_os_error().unwrap_or(0), "cannot open status file")
-        })?;
-    file.write_all(data.as_bytes()).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "cannot write status file")
-    })?;
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot open status file"))?;
+    file.write_all(data.as_bytes())
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot write status file"))?;
     drop(file);
 
-    std::fs::rename(&tmp, &final_path).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "cannot rename status file")
-    })
+    std::fs::rename(&tmp, &final_path)
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot rename status file"))
 }
 
 /// Read `<run>/<id>/status`. A missing status with a missing state directory is
@@ -322,9 +316,8 @@ pub fn write_exec_fifo(run_dir: &Path, id: &str) -> Result<()> {
             format!("unlink `{}`", path.display()),
         )
     })?;
-    file.write_all(&[0]).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "write to exec.fifo")
-    })
+    file.write_all(&[0])
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "write to exec.fifo"))
 }
 
 /// Whether `<run>/<id>/exec.fifo` exists (`libcrun_status_has_read_exec_fifo`).
@@ -356,9 +349,8 @@ pub fn write_pid_file(path: &Path, pid: i32) -> Result<()> {
 }
 
 fn to_cstring(path: &Path) -> Result<CString> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        CrageError::new(0, format!("path contains NUL: `{}`", path.display()))
-    })
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| CrageError::new(0, format!("path contains NUL: `{}`", path.display())))
 }
 
 #[cfg(test)]
@@ -443,12 +435,16 @@ mod tests {
     fn missing_required_key_errors_with_name() {
         let json = r#"{"pid": 1, "cgroup-path": "", "bundle": "/b", "created": "t"}"#;
         let err = Status::from_json(json, "status").unwrap_err();
-        assert!(err.to_string().contains("`rootfs` missing in `status`"), "{err}");
+        assert!(
+            err.to_string().contains("`rootfs` missing in `status`"),
+            "{err}"
+        );
     }
 
     #[test]
     fn wrong_type_required_key_errors() {
-        let json = r#"{"pid": "x", "cgroup-path": "", "rootfs": "/r", "bundle": "/b", "created": "t"}"#;
+        let json =
+            r#"{"pid": "x", "cgroup-path": "", "rootfs": "/r", "bundle": "/b", "created": "t"}"#;
         let err = Status::from_json(json, "status").unwrap_err();
         assert!(
             err.to_string().contains("`pid` is not a numeric value"),
@@ -506,7 +502,10 @@ mod tests {
             run_dir(None, Some(OsStr::new("/xdg"))),
             PathBuf::from("/xdg/crage")
         );
-        assert_eq!(run_dir(None, Some(OsStr::new(""))), PathBuf::from("/run/crage"));
+        assert_eq!(
+            run_dir(None, Some(OsStr::new(""))),
+            PathBuf::from("/run/crage")
+        );
         assert_eq!(run_dir(None, None), PathBuf::from("/run/crage"));
     }
 
