@@ -93,11 +93,7 @@ extern "C" {
     /// Create a directory.
     pub fn mkdir(path: *const std::os::raw::c_char, mode: u32) -> i32;
     /// Create a device node.
-    pub fn mknod(
-        path: *const std::os::raw::c_char,
-        mode: u32,
-        dev: u64,
-    ) -> i32;
+    pub fn mknod(path: *const std::os::raw::c_char, mode: u32, dev: u64) -> i32;
     /// Operation on a process/thread.
     pub fn prctl(option: i32, ...) -> i32;
     /// Execute a program, replacing the current process image.
@@ -119,7 +115,10 @@ extern "C" {
     /// Duplicate a file descriptor onto a fixed number with flags.
     pub fn dup3(oldfd: i32, newfd: i32, flags: i32) -> i32;
     /// Create a symbolic link.
-    pub fn symlink(target: *const std::os::raw::c_char, linkpath: *const std::os::raw::c_char) -> i32;
+    pub fn symlink(
+        target: *const std::os::raw::c_char,
+        linkpath: *const std::os::raw::c_char,
+    ) -> i32;
     /// Remove a name from the filesystem.
     pub fn unlink(path: *const std::os::raw::c_char) -> i32;
     /// Create an endpoint for communication.
