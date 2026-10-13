@@ -263,8 +263,9 @@ fn syscall_alias(name: &str) -> &str {
 /// `semget`, and so on.  The selector is argument 0 of the multiplexer.
 ///
 /// Argument comparisons supplied for the original syscall cannot be applied
-/// to the pointed-to argument array, so libseccomp applies only the selector
-/// condition to this legacy path.  We intentionally match that behavior.
+/// to the pointed-to argument array.  A selector-only translation would widen
+/// such a rule, so [`resolve_rules_for_arch`] rejects conditioned rules instead
+/// of emitting one for this legacy path.
 #[cfg(target_arch = "x86_64")]
 fn x86_legacy_multiplexer(name: &str) -> Option<(u32, u32)> {
     const SOCKETCALL: u32 = 102;
@@ -697,6 +698,16 @@ fn resolve_rules_for_arch(
         } else {
             None
         };
+        #[cfg(target_arch = "x86_64")]
+        if legacy_multiplexer.is_some() && !rule.conds.is_empty() {
+            return Err(CrageError::new(
+                0,
+                format!(
+                    "syscall `{}` argument conditions cannot be represented faithfully for i386 legacy socketcall/ipc",
+                    rule.name
+                ),
+            ));
+        }
 
         let nr = match syscall_nr_for_arch(arch, rule.name) {
             Some(nr) => Some(nr),
@@ -1404,6 +1415,89 @@ mod tests {
         assert_eq!(
             eval_with_arch(&prog, 117, AUDIT_ARCH_X86, [2, 0, 0, 0, 0, 0]),
             SECCOMP_RET_ALLOW
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn i386_legacy_multiplexed_conditions_are_rejected() {
+        for name in ["socket", "semget"] {
+            let sec = Seccomp {
+                default_action: "SCMP_ACT_ERRNO".to_owned(),
+                default_errno: Some(1),
+                architectures: vec!["SCMP_ARCH_X86".to_owned()],
+                // This must not become an unconditional selector-only ALLOW
+                // for socketcall(2) or ipc(2).
+                syscalls: vec![SeccompSyscall {
+                    names: vec![name.to_owned()],
+                    action: "SCMP_ACT_ALLOW".to_owned(),
+                    args: vec![crate::config::SeccompArg {
+                        index: 0,
+                        value: 1,
+                        value_two: 0,
+                        op: "SCMP_CMP_EQ".to_owned(),
+                    }],
+                    ..SeccompSyscall::default()
+                }],
+                ..Seccomp::default()
+            };
+            let error = compile(&sec, false).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+            assert!(
+                error.contains("cannot be represented faithfully"),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn explicit_i386_multiplexer_rules_retain_conditions() {
+        let cond = Cond {
+            index: 0,
+            op: ARG_CMP_EQ,
+            value: 1,
+            mask: 0,
+        };
+        for (name, nr) in [("socketcall", 102), ("ipc", 117)] {
+            let rules = [RuleSpec {
+                name,
+                action: SECCOMP_RET_ALLOW,
+                conds: vec![cond],
+            }];
+            assert_eq!(
+                resolve_rules_for_arch(&rules, SyscallArch::X86, false).unwrap(),
+                vec![(nr, SECCOMP_RET_ALLOW, vec![cond])],
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn native_conditioned_socket_rule_remains_supported() {
+        let sec = Seccomp {
+            default_action: "SCMP_ACT_ERRNO".to_owned(),
+            default_errno: Some(1),
+            syscalls: vec![SeccompSyscall {
+                names: vec!["socket".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                args: vec![crate::config::SeccompArg {
+                    index: 0,
+                    value: 2,
+                    value_two: 0,
+                    op: "SCMP_CMP_EQ".to_owned(),
+                }],
+                ..SeccompSyscall::default()
+            }],
+            ..Seccomp::default()
+        };
+        let prog = compile(&sec, false).unwrap();
+        let socket = syscall_nr("socket").unwrap();
+        assert_eq!(eval(&prog, socket, [2, 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            eval(&prog, socket, [1, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
         );
     }
 
