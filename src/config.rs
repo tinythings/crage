@@ -302,7 +302,10 @@ fn required_field(field: &str, source: &str) -> CrageError {
 }
 
 fn optional_str(value: &JsonValue, key: &str) -> Option<String> {
-    value.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+    value
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
 }
 
 fn bool_field(value: &JsonValue, key: &str) -> bool {
@@ -317,7 +320,11 @@ fn u32_field(value: &JsonValue, key: &str) -> u32 {
 }
 
 fn u64_field(value: &JsonValue, key: &str) -> u64 {
-    value.get(key).and_then(JsonValue::as_i64).unwrap_or(0).max(0) as u64
+    value
+        .get(key)
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0)
+        .max(0) as u64
 }
 
 fn string_array(value: &JsonValue, key: &str) -> Vec<String> {
@@ -354,7 +361,10 @@ fn parse_process(value: &JsonValue, source: &str) -> Result<Process> {
                 uid: u32_field(user, "uid"),
                 gid: u32_field(user, "gid"),
                 additional_gids,
-                umask: user.get("umask").and_then(JsonValue::as_i64).map(|n| n as u32),
+                umask: user
+                    .get("umask")
+                    .and_then(JsonValue::as_i64)
+                    .map(|n| n as u32),
             }
         }
         _ => User::default(),
@@ -435,10 +445,13 @@ fn parse_linux(value: &JsonValue, source: &str) -> Result<Linux> {
                 .and_then(JsonValue::as_str)
                 .map(str::to_owned)
                 .ok_or_else(|| required_field("type", source))?;
-            let path = item
-                .get("path")
-                .and_then(JsonValue::as_str)
-                .and_then(|p| if p.is_empty() { None } else { Some(p.to_owned()) });
+            let path = item.get("path").and_then(JsonValue::as_str).and_then(|p| {
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_owned())
+                }
+            });
             namespaces.push(Namespace { typ, path });
         }
     }
@@ -460,7 +473,7 @@ fn parse_linux(value: &JsonValue, source: &str) -> Result<Linux> {
 /// follows libocispec's permissive type-mismatch policy, but applying that
 /// policy to a security filter can silently discard a deny rule.  Once a
 /// seccomp object is present, every field CRAGE consumes must therefore have
-    /// the required type and range.
+/// the required type and range.
 fn parse_seccomp(linux: &JsonValue, source: &str) -> Result<Option<Seccomp>> {
     let sec = match linux.get("seccomp") {
         Some(value @ JsonValue::Object(_)) => value,
@@ -482,74 +495,84 @@ fn parse_seccomp(linux: &JsonValue, source: &str) -> Result<Option<Seccomp>> {
     match sec.get("syscalls") {
         None => {}
         Some(JsonValue::Array(items)) => {
-        for item in items {
-            if !matches!(item, JsonValue::Object(_)) {
-                return Err(load_error(source, "`linux.seccomp.syscalls[]` must be an object"));
-            }
-            let names = seccomp_required_string_array(item, "names", source, "linux.seccomp.syscalls[]")?;
-            if names.is_empty() {
-                return Err(load_error(
-                    source,
-                    "`linux.seccomp.syscalls[].names` must not be empty",
-                ));
-            }
-            let action = seccomp_required_str(item, "action", source, "linux.seccomp.syscalls[]")?;
-            let errno = seccomp_optional_u32(item, "errnoRet", source, "linux.seccomp.syscalls[]")?;
-            let args = match item.get("args") {
-                None => Vec::new(),
-                Some(JsonValue::Array(items)) => {
-                    let mut args = Vec::with_capacity(items.len());
-                    for arg in items {
-                        if !matches!(arg, JsonValue::Object(_)) {
-                            return Err(load_error(
-                                source,
-                                "`linux.seccomp.syscalls[].args[]` must be an object",
-                            ));
-                        }
-                        args.push(SeccompArg {
-                            index: seccomp_required_u32(
-                                arg,
-                                "index",
-                                source,
-                                "linux.seccomp.syscalls[].args[]",
-                            )?,
-                            value: seccomp_required_u64(
-                                arg,
-                                "value",
-                                source,
-                                "linux.seccomp.syscalls[].args[]",
-                            )?,
-                            value_two: seccomp_optional_u64(
-                                arg,
-                                "valueTwo",
-                                source,
-                                "linux.seccomp.syscalls[].args[]",
-                            )?
-                            .unwrap_or(0),
-                            op: seccomp_required_str(
-                                arg,
-                                "op",
-                                source,
-                                "linux.seccomp.syscalls[].args[]",
-                            )?,
-                        });
-                    }
-                    args
-                }
-                Some(_) => {
+            for item in items {
+                if !matches!(item, JsonValue::Object(_)) {
                     return Err(load_error(
                         source,
-                        "`linux.seccomp.syscalls[].args` must be an array when present",
-                    ))
+                        "`linux.seccomp.syscalls[]` must be an object",
+                    ));
                 }
-            };
-            syscalls.push(SeccompSyscall {
-                names,
-                action,
-                errno,
-                args,
-            });
-        }
+                let names = seccomp_required_string_array(
+                    item,
+                    "names",
+                    source,
+                    "linux.seccomp.syscalls[]",
+                )?;
+                if names.is_empty() {
+                    return Err(load_error(
+                        source,
+                        "`linux.seccomp.syscalls[].names` must not be empty",
+                    ));
+                }
+                let action =
+                    seccomp_required_str(item, "action", source, "linux.seccomp.syscalls[]")?;
+                let errno =
+                    seccomp_optional_u32(item, "errnoRet", source, "linux.seccomp.syscalls[]")?;
+                let args = match item.get("args") {
+                    None => Vec::new(),
+                    Some(JsonValue::Array(items)) => {
+                        let mut args = Vec::with_capacity(items.len());
+                        for arg in items {
+                            if !matches!(arg, JsonValue::Object(_)) {
+                                return Err(load_error(
+                                    source,
+                                    "`linux.seccomp.syscalls[].args[]` must be an object",
+                                ));
+                            }
+                            args.push(SeccompArg {
+                                index: seccomp_required_u32(
+                                    arg,
+                                    "index",
+                                    source,
+                                    "linux.seccomp.syscalls[].args[]",
+                                )?,
+                                value: seccomp_required_u64(
+                                    arg,
+                                    "value",
+                                    source,
+                                    "linux.seccomp.syscalls[].args[]",
+                                )?,
+                                value_two: seccomp_optional_u64(
+                                    arg,
+                                    "valueTwo",
+                                    source,
+                                    "linux.seccomp.syscalls[].args[]",
+                                )?
+                                .unwrap_or(0),
+                                op: seccomp_required_str(
+                                    arg,
+                                    "op",
+                                    source,
+                                    "linux.seccomp.syscalls[].args[]",
+                                )?,
+                            });
+                        }
+                        args
+                    }
+                    Some(_) => {
+                        return Err(load_error(
+                            source,
+                            "`linux.seccomp.syscalls[].args` must be an array when present",
+                        ))
+                    }
+                };
+                syscalls.push(SeccompSyscall {
+                    names,
+                    action,
+                    errno,
+                    args,
+                });
+            }
         }
         Some(_) => {
             return Err(load_error(
@@ -581,7 +604,12 @@ fn seccomp_required_str(value: &JsonValue, key: &str, source: &str, scope: &str)
     }
 }
 
-fn seccomp_string_array(value: &JsonValue, key: &str, source: &str, scope: &str) -> Result<Vec<String>> {
+fn seccomp_string_array(
+    value: &JsonValue,
+    key: &str,
+    source: &str,
+    scope: &str,
+) -> Result<Vec<String>> {
     match value.get(key) {
         None => Ok(Vec::new()),
         Some(JsonValue::Array(items)) => {
@@ -590,13 +618,19 @@ fn seccomp_string_array(value: &JsonValue, key: &str, source: &str, scope: &str)
                 let Some(item) = item.as_str() else {
                     return Err(load_error(
                         source,
-                        format!("{} must contain only strings", seccomp_field_name(scope, key)),
+                        format!(
+                            "{} must contain only strings",
+                            seccomp_field_name(scope, key)
+                        ),
                     ));
                 };
                 if item.is_empty() {
                     return Err(load_error(
                         source,
-                        format!("{} must not contain an empty string", seccomp_field_name(scope, key)),
+                        format!(
+                            "{} must not contain an empty string",
+                            seccomp_field_name(scope, key)
+                        ),
                     ));
                 }
                 result.push(item.to_owned());
@@ -605,7 +639,10 @@ fn seccomp_string_array(value: &JsonValue, key: &str, source: &str, scope: &str)
         }
         Some(_) => Err(load_error(
             source,
-            format!("{} must be an array when present", seccomp_field_name(scope, key)),
+            format!(
+                "{} must be an array when present",
+                seccomp_field_name(scope, key)
+            ),
         )),
     }
 }
@@ -625,13 +662,21 @@ fn seccomp_required_string_array(
     seccomp_string_array(value, key, source, scope)
 }
 
-fn seccomp_optional_u64(value: &JsonValue, key: &str, source: &str, scope: &str) -> Result<Option<u64>> {
+fn seccomp_optional_u64(
+    value: &JsonValue,
+    key: &str,
+    source: &str,
+    scope: &str,
+) -> Result<Option<u64>> {
     match value.get(key) {
         None => Ok(None),
         Some(value) => value.as_u64().map(Some).ok_or_else(|| {
             load_error(
                 source,
-                format!("{} must be an unsigned integer", seccomp_field_name(scope, key)),
+                format!(
+                    "{} must be an unsigned integer",
+                    seccomp_field_name(scope, key)
+                ),
             )
         }),
     }
@@ -646,7 +691,12 @@ fn seccomp_required_u64(value: &JsonValue, key: &str, source: &str, scope: &str)
     })
 }
 
-fn seccomp_optional_u32(value: &JsonValue, key: &str, source: &str, scope: &str) -> Result<Option<u32>> {
+fn seccomp_optional_u32(
+    value: &JsonValue,
+    key: &str,
+    source: &str,
+    scope: &str,
+) -> Result<Option<u32>> {
     seccomp_optional_u64(value, key, source, scope)?.map_or(Ok(None), |value| {
         u32::try_from(value).map(Some).map_err(|_| {
             load_error(
@@ -691,7 +741,9 @@ pub fn parse_resources_object(res: &JsonValue) -> Resources {
             .map(|n| n as u64)
     };
     let str_of = |obj: Option<&JsonValue>, key: &str| -> Option<String> {
-        obj.and_then(|o| o.get(key)).and_then(JsonValue::as_str).map(str::to_owned)
+        obj.and_then(|o| o.get(key))
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
     };
 
     let mut unified = Vec::new();
@@ -777,7 +829,8 @@ fn parse_hooks(value: &JsonValue) -> Hooks {
     }
 }
 
-fn parse_annotations(value: &JsonValue) -> Vec<(String, String)> {    match value.get("annotations") {
+fn parse_annotations(value: &JsonValue) -> Vec<(String, String)> {
+    match value.get("annotations") {
         Some(JsonValue::Object(members)) => members
             .iter()
             .filter_map(|(key, value)| value.as_str().map(|v| (key.clone(), v.to_owned())))
@@ -832,7 +885,10 @@ mod tests {
         let config = Config::from_json(json, "config.json").unwrap();
         assert!(config.process.is_none());
         let err = config.validate_for_create(false).unwrap_err();
-        assert!(err.to_string().contains("block `process` not found"), "{err}");
+        assert!(
+            err.to_string().contains("block `process` not found"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -852,7 +908,10 @@ mod tests {
         let json = r#"{"ociVersion":"1.0.0","process":{"cwd":"/"},"linux":{}}"#;
         let config = Config::from_json(json, "config.json").unwrap();
         let err = config.validate_for_create(false).unwrap_err();
-        assert!(err.to_string().contains("no `root` block specified"), "{err}");
+        assert!(
+            err.to_string().contains("no `root` block specified"),
+            "{err}"
+        );
 
         // With a handler, root/mounts are not required; process is present here.
         config.validate_for_create(true).unwrap();
@@ -863,8 +922,7 @@ mod tests {
         let json = r#"{"ociVersion":"1.0.0","process":{},"linux":{}}"#;
         let err = Config::from_json(json, "config.json").unwrap_err();
         assert!(
-            err.to_string()
-                .contains("Required field 'cwd' not present"),
+            err.to_string().contains("Required field 'cwd' not present"),
             "{err}"
         );
 
@@ -936,13 +994,7 @@ mod tests {
             }}
         }"#;
         let config = Config::from_json(json, "config.json").unwrap();
-        let arg = &config
-            .linux
-            .unwrap()
-            .seccomp
-            .unwrap()
-            .syscalls[0]
-            .args[0];
+        let arg = &config.linux.unwrap().seccomp.unwrap().syscalls[0].args[0];
         assert_eq!(arg.value, u64::MAX);
         assert_eq!(arg.value_two, 1u64 << 63);
     }
