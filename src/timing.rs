@@ -24,7 +24,10 @@ fn now_ns() -> i64 {
 
 /// Read `CRAGE_TIMING` once (call from `main`).
 pub fn init() {
-    ENABLED.store(std::env::var_os("CRAGE_TIMING").is_some(), Ordering::Relaxed);
+    ENABLED.store(
+        std::env::var_os("CRAGE_TIMING").is_some(),
+        Ordering::Relaxed,
+    );
 }
 
 /// Whether timing is enabled.
