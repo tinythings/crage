@@ -6,6 +6,8 @@
 //! be performed from a multithreaded harness (the child can inherit a lock held
 //! by another thread and deadlock).
 
+pub mod cgroup_resources;
+pub mod cgroups;
 pub mod cli;
 pub mod cloned_binary;
 pub mod commands;
@@ -24,15 +26,13 @@ pub mod process;
 pub mod rootfs;
 pub mod seccomp;
 pub mod signals;
-pub mod systemd;
-pub mod terminal;
-pub mod timing;
 pub mod spec;
 pub mod status;
 pub mod sys;
+pub mod systemd;
+pub mod terminal;
+pub mod timing;
 pub mod userns;
-pub mod cgroups;
-pub mod cgroup_resources;
 
 #[cfg(test)]
 #[global_allocator]
