@@ -240,14 +240,9 @@ pub fn parse_options(options: &[String]) -> Result<ParsedOptions> {
 pub fn default_flags(destination: &str) -> (u64, &'static str) {
     match destination {
         "/proc" => (0, ""),
-        "/sys/fs/cgroup" | "/dev/cgroup" => {
-            (MS_NOEXEC | MS_NOSUID | MS_STRICTATIME, "none,name=")
-        }
+        "/sys/fs/cgroup" | "/dev/cgroup" => (MS_NOEXEC | MS_NOSUID | MS_STRICTATIME, "none,name="),
         "/dev" => (MS_NOEXEC | MS_STRICTATIME, "mode=755"),
-        "/dev/shm" => (
-            MS_NOEXEC | MS_NOSUID | MS_NODEV,
-            "mode=1777,size=65536k",
-        ),
+        "/dev/shm" => (MS_NOEXEC | MS_NOSUID | MS_NODEV, "mode=1777,size=65536k"),
         "/dev/mqueue" => (MS_NOEXEC | MS_NOSUID | MS_NODEV, ""),
         "/dev/pts" => (MS_NOEXEC | MS_NOSUID, "newinstance,ptmxmode=0666,mode=620"),
         "/sys" => (MS_NOEXEC | MS_NOSUID | MS_NODEV, ""),
@@ -317,9 +312,7 @@ impl MountTable {
             }
 
             let source_is_dir = match (&mount.source, parsed.bind) {
-                (Some(src), true) => std::fs::metadata(src)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(true),
+                (Some(src), true) => std::fs::metadata(src).map(|m| m.is_dir()).unwrap_or(true),
                 _ => true,
             };
 
@@ -429,7 +422,11 @@ pub fn apply(table: &MountTable, rootfs: &CStr) -> ChildResult<()> {
 
         // SAFETY: all pointers are valid NUL-terminated strings for the call.
         let r = if entry.bind {
-            let source = entry.source.as_ref().map(|s| s.as_ptr()).unwrap_or(target.as_ptr());
+            let source = entry
+                .source
+                .as_ref()
+                .map(|s| s.as_ptr())
+                .unwrap_or(target.as_ptr());
             let bind_flags = MS_BIND | if entry.recursive { MS_REC } else { 0 };
             let mut r = unsafe {
                 sys::mount(
@@ -623,10 +620,7 @@ mod tests {
             "noexec".to_owned(),
         ])
         .unwrap();
-        assert_eq!(
-            parsed.flags,
-            MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC
-        );
+        assert_eq!(parsed.flags, MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
         assert_eq!(parsed.data, "");
     }
 
@@ -671,7 +665,10 @@ mod tests {
             default_flags("/dev/shm").0,
             MS_NOEXEC | MS_NOSUID | MS_NODEV
         );
-        assert_eq!(default_flags("/dev/pts").1, "newinstance,ptmxmode=0666,mode=620");
+        assert_eq!(
+            default_flags("/dev/pts").1,
+            "newinstance,ptmxmode=0666,mode=620"
+        );
         assert_eq!(default_flags("/other").0, 0);
     }
 
