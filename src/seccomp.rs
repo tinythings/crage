@@ -137,7 +137,10 @@ pub fn flags_from_spec(flags: &[String]) -> Result<u32> {
     }
     let mut mask = 0u32;
     for flag in flags {
-        let flag = flag.trim().strip_prefix("SECCOMP_FILTER_FLAG_").unwrap_or(flag);
+        let flag = flag
+            .trim()
+            .strip_prefix("SECCOMP_FILTER_FLAG_")
+            .unwrap_or(flag);
         mask |= match flag {
             "TSYNC" => FILTER_FLAG_TSYNC,
             "LOG" => FILTER_FLAG_LOG,
@@ -214,7 +217,10 @@ fn arch_from_name(name: &str) -> Result<SyscallArch> {
         }
     };
     #[cfg(target_arch = "x86_64")]
-    let supported = matches!(arch, SyscallArch::X86_64 | SyscallArch::X86 | SyscallArch::X32);
+    let supported = matches!(
+        arch,
+        SyscallArch::X86_64 | SyscallArch::X86 | SyscallArch::X32
+    );
     #[cfg(target_arch = "aarch64")]
     let supported = matches!(arch, SyscallArch::Aarch64);
     if !supported {
@@ -261,6 +267,10 @@ fn syscall_alias(name: &str) -> &str {
 /// selector rule for those legacy entry points in addition to a direct rule;
 /// without it, a raw `int $0x80` caller can bypass a rule named `socket`,
 /// `semget`, and so on.  The selector is argument 0 of the multiplexer.
+///
+/// `ksys_ipc` first saves `call >> 16` as a version and dispatches on
+/// `call & 0xffff`; its selector condition must consequently ignore the upper
+/// version bits.  `socketcall` has no corresponding version field.
 ///
 /// Argument comparisons supplied for the original syscall cannot be applied
 /// to the pointed-to argument array.  A selector-only translation would widen
@@ -388,12 +398,43 @@ struct Cond {
     mask: u64,
 }
 
+/// Build the condition for a legacy i386 multiplexer selector.  IPC's upper
+/// selector bits are a version field, whereas socketcall's selector is exact.
+#[cfg(target_arch = "x86_64")]
+fn x86_legacy_selector_condition(nr: u32, selector: u32) -> Cond {
+    const SOCKETCALL: u32 = 102;
+    const IPC: u32 = 117;
+    match nr {
+        SOCKETCALL => Cond {
+            index: 0,
+            op: ARG_CMP_EQ,
+            value: selector as u64,
+            mask: 0,
+        },
+        IPC => Cond {
+            index: 0,
+            op: ARG_CMP_MASKED_EQ,
+            // `MASKED_EQ` stores its mask in `value` and datum in `mask`.
+            // Linux's IPC dispatcher uses only the low 16-bit selector.
+            value: 0xffff,
+            mask: selector as u64,
+        },
+        _ => unreachable!("unknown i386 legacy multiplexer"),
+    }
+}
+
 /// Relative jump offset for a conditional jump at absolute index `from`
 /// targeting absolute index `to`.  Conditional classic-BPF offsets are u8;
 /// truncation would redirect a deny path, so reject it instead.
 fn jump_off(from: usize, to: usize) -> Result<u8> {
-    let Some(offset) = to.checked_sub(from).and_then(|distance| distance.checked_sub(1)) else {
-        return Err(CrageError::new(0, "invalid backward seccomp conditional jump"));
+    let Some(offset) = to
+        .checked_sub(from)
+        .and_then(|distance| distance.checked_sub(1))
+    else {
+        return Err(CrageError::new(
+            0,
+            "invalid backward seccomp conditional jump",
+        ));
     };
     u8::try_from(offset)
         .map_err(|_| CrageError::new(0, "seccomp conditional jump exceeds BPF u8 range"))
@@ -403,7 +444,10 @@ fn jump_off(from: usize, to: usize) -> Result<u8> {
 /// classic-BPF jumps, `JA` takes its 32-bit offset from the `k` field, not
 /// `jt` or `jf` (`linux/filter.h`).
 fn ja_off(from: usize, to: usize) -> Result<u32> {
-    let Some(offset) = to.checked_sub(from).and_then(|distance| distance.checked_sub(1)) else {
+    let Some(offset) = to
+        .checked_sub(from)
+        .and_then(|distance| distance.checked_sub(1))
+    else {
         return Err(CrageError::new(0, "invalid backward seccomp JA jump"));
     };
     u32::try_from(offset).map_err(|_| CrageError::new(0, "seccomp JA jump exceeds BPF u32 range"))
@@ -685,6 +729,36 @@ fn expanded_rules<'a>(sec: &'a Seccomp, default: u32) -> Result<Vec<RuleSpec<'a>
     Ok(rules)
 }
 
+/// A condition on a named i386 subcall cannot be applied to the pointed-to
+/// argument array of `socketcall` or `ipc`.  Check the original OCI entries,
+/// rather than only expanded non-default rules, so a redundant-action rule
+/// cannot make the entire profile appear compilable.
+#[cfg(target_arch = "x86_64")]
+fn reject_unrepresentable_x86_legacy_conditions(
+    sec: &Seccomp,
+    architectures: &[SyscallArch],
+) -> Result<()> {
+    if !architectures.contains(&SyscallArch::X86) {
+        return Ok(());
+    }
+    for sc in &sec.syscalls {
+        if sc.args.is_empty() {
+            continue;
+        }
+        for name in &sc.names {
+            if x86_legacy_multiplexer(name).is_some() {
+                return Err(CrageError::new(
+                    0,
+                    format!(
+                        "syscall `{name}` argument conditions cannot be represented faithfully for i386 legacy socketcall/ipc"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_rules_for_arch(
     rules: &[RuleSpec<'_>],
     arch: SyscallArch,
@@ -756,12 +830,7 @@ fn resolve_rules_for_arch(
             resolved.push((
                 nr,
                 rule.action,
-                vec![Cond {
-                    index: 0,
-                    op: ARG_CMP_EQ,
-                    value: selector as u64,
-                    mask: 0,
-                }],
+                vec![x86_legacy_selector_condition(nr, selector)],
             ));
         }
     }
@@ -797,7 +866,10 @@ fn compile_arch_block(rules: &[(u32, u32, Vec<Cond>)], default: u32) -> Result<V
             let before = body.len();
             emit_cond(&mut body, cond, match_at, &mut misses)?;
             if body.len() - before != sizes[index] {
-                return Err(CrageError::new(0, "seccomp condition encoder size mismatch"));
+                return Err(CrageError::new(
+                    0,
+                    "seccomp condition encoder size mismatch",
+                ));
             }
             group_at += sizes[index];
         }
@@ -853,14 +925,20 @@ fn validate_program(prog: &[SockFilter]) -> Result<()> {
         ));
     }
     if prog.last().map(|ins| ins.code) != Some(RET_K) {
-        return Err(CrageError::new(0, "seccomp BPF program does not end in RET"));
+        return Err(CrageError::new(
+            0,
+            "seccomp BPF program does not end in RET",
+        ));
     }
     for (at, ins) in prog.iter().enumerate() {
         match ins.code {
             LD_W_ABS | ALU_AND_K | RET_K => {}
             JA => {
                 if bpf_target(at, ins.k as usize)? >= prog.len() {
-                    return Err(CrageError::new(0, "seccomp BPF JA target is outside program"));
+                    return Err(CrageError::new(
+                        0,
+                        "seccomp BPF JA target is outside program",
+                    ));
                 }
             }
             JEQ_K | JGT_K | JGE_K | JSET_K => {
@@ -884,7 +962,10 @@ fn validate_program(prog: &[SockFilter]) -> Result<()> {
     Ok(())
 }
 
-fn checked_program_len(dispatch_len: usize, blocks: &[(SyscallArch, Vec<SockFilter>)]) -> Result<usize> {
+fn checked_program_len(
+    dispatch_len: usize,
+    blocks: &[(SyscallArch, Vec<SockFilter>)],
+) -> Result<usize> {
     let total = blocks.iter().try_fold(dispatch_len, |total, (_, block)| {
         total
             .checked_add(block.len())
@@ -999,7 +1080,9 @@ fn compile_dispatch_x86_64(blocks: Vec<(SyscallArch, Vec<SockFilter>)>) -> Resul
 }
 
 #[cfg(target_arch = "aarch64")]
-fn compile_dispatch_aarch64(blocks: Vec<(SyscallArch, Vec<SockFilter>)>) -> Result<Vec<SockFilter>> {
+fn compile_dispatch_aarch64(
+    blocks: Vec<(SyscallArch, Vec<SockFilter>)>,
+) -> Result<Vec<SockFilter>> {
     let native = block(&blocks, SyscallArch::Aarch64)?;
     // AArch64 has no compat ABI implemented by this compiler. `arch_from_name`
     // rejects other architecture names, so foreign ABI values must be killed.
@@ -1024,6 +1107,8 @@ pub fn compile(sec: &Seccomp, strict_unknown: bool) -> Result<Vec<SockFilter>> {
     let default = action_from_name(&sec.default_action, sec.default_errno)?;
     let rules = expanded_rules(sec, default)?;
     let architectures = selected_architectures(sec)?;
+    #[cfg(target_arch = "x86_64")]
+    reject_unrepresentable_x86_legacy_conditions(sec, &architectures)?;
 
     let mut blocks = Vec::with_capacity(architectures.len());
     for arch in architectures {
@@ -1131,7 +1216,15 @@ mod tests {
         assert_eq!(prog.len(), 13);
         #[cfg(target_arch = "aarch64")]
         assert_eq!(prog.len(), 8);
-        assert_eq!(*prog.last().unwrap(), SockFilter { code: RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | 1 });
+        assert_eq!(
+            *prog.last().unwrap(),
+            SockFilter {
+                code: RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | 1
+            }
+        );
     }
 
     #[test]
@@ -1236,7 +1329,11 @@ mod tests {
                 &["getpid", "openat2", "landlock_create_ruleset"][..],
             ),
             ("x86", SyscallArch::X86, &["getpid", "openat2", "bpf"][..]),
-            ("x32", SyscallArch::X32, &["getpid", "openat2", "clone3"][..]),
+            (
+                "x32",
+                SyscallArch::X32,
+                &["getpid", "openat2", "clone3"][..],
+            ),
         ] {
             for name in names {
                 let output = match Command::new("scmp_sys_resolver")
@@ -1245,7 +1342,9 @@ mod tests {
                 {
                     Ok(output) => output,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        eprintln!("skipping libseccomp resolver oracle: scmp_sys_resolver is unavailable");
+                        eprintln!(
+                            "skipping libseccomp resolver oracle: scmp_sys_resolver is unavailable"
+                        );
                         return;
                     }
                     Err(error) => panic!("run scmp_sys_resolver: {error}"),
@@ -1286,7 +1385,9 @@ mod tests {
             {
                 Ok(output) => output,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!("skipping libseccomp multiplexer oracle: scmp_sys_resolver is unavailable");
+                    eprintln!(
+                        "skipping libseccomp multiplexer oracle: scmp_sys_resolver is unavailable"
+                    );
                     return;
                 }
                 Err(error) => panic!("run scmp_sys_resolver: {error}"),
@@ -1318,7 +1419,9 @@ mod tests {
             {
                 Ok(output) => output,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!("skipping libseccomp resolver oracle: scmp_sys_resolver is unavailable");
+                    eprintln!(
+                        "skipping libseccomp resolver oracle: scmp_sys_resolver is unavailable"
+                    );
                     return;
                 }
                 Err(error) => panic!("run scmp_sys_resolver: {error}"),
@@ -1420,6 +1523,113 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn i386_legacy_ipc_selector_ignores_version_bits() {
+        const IPC: u32 = 117;
+        // `ksys_ipc` dispatches on `call & 0xffff`; the latter two values
+        // carry nonzero version fields and must retain selector SEMGET=2.
+        let semget_selectors = [2u64, 0x0001_0002, 0x0100_0002];
+        let unrelated_selectors = [1u64, 0x0001_0001, 11];
+
+        // A deny rule under default ALLOW must cover unversioned and versioned
+        // selectors alike, while unrelated operations keep the default.
+        let deny = Seccomp {
+            default_action: "SCMP_ACT_ALLOW".to_owned(),
+            architectures: vec!["SCMP_ARCH_X86".to_owned()],
+            syscalls: vec![SeccompSyscall {
+                names: vec!["semget".to_owned()],
+                action: "SCMP_ACT_ERRNO".to_owned(),
+                errno: Some(13),
+                ..SeccompSyscall::default()
+            }],
+            ..Seccomp::default()
+        };
+        let prog = compile(&deny, false).unwrap();
+        for selector in semget_selectors {
+            assert_eq!(
+                eval_with_arch(&prog, IPC, AUDIT_ARCH_X86, [selector, 0, 0, 0, 0, 0]),
+                SECCOMP_RET_ERRNO | 13,
+                "semget IPC selector {selector:#x} must be denied"
+            );
+        }
+        for selector in unrelated_selectors {
+            assert_eq!(
+                eval_with_arch(&prog, IPC, AUDIT_ARCH_X86, [selector, 0, 0, 0, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "unrelated IPC selector {selector:#x} must retain default ALLOW"
+            );
+        }
+
+        // An ALLOW rule under default DENY has the inverse requirement.
+        let allow = Seccomp {
+            default_action: "SCMP_ACT_ERRNO".to_owned(),
+            default_errno: Some(1),
+            architectures: vec!["SCMP_ARCH_X86".to_owned()],
+            syscalls: vec![SeccompSyscall {
+                names: vec!["semget".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                ..SeccompSyscall::default()
+            }],
+            ..Seccomp::default()
+        };
+        let prog = compile(&allow, false).unwrap();
+        for selector in semget_selectors {
+            assert_eq!(
+                eval_with_arch(&prog, IPC, AUDIT_ARCH_X86, [selector, 0, 0, 0, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "semget IPC selector {selector:#x} must be allowed"
+            );
+        }
+        for selector in unrelated_selectors {
+            assert_eq!(
+                eval_with_arch(&prog, IPC, AUDIT_ARCH_X86, [selector, 0, 0, 0, 0, 0]),
+                SECCOMP_RET_ERRNO | 1,
+                "unrelated IPC selector {selector:#x} must retain default ERRNO"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn i386_legacy_unconditional_allow_rules_override_default_deny() {
+        let sec = Seccomp {
+            default_action: "SCMP_ACT_ERRNO".to_owned(),
+            default_errno: Some(1),
+            architectures: vec!["SCMP_ARCH_X86".to_owned()],
+            syscalls: vec![
+                SeccompSyscall {
+                    names: vec!["socket".to_owned()],
+                    action: "SCMP_ACT_ALLOW".to_owned(),
+                    ..SeccompSyscall::default()
+                },
+                SeccompSyscall {
+                    names: vec!["semop".to_owned()],
+                    action: "SCMP_ACT_ALLOW".to_owned(),
+                    ..SeccompSyscall::default()
+                },
+            ],
+            ..Seccomp::default()
+        };
+        let prog = compile(&sec, false).unwrap();
+        assert_eq!(
+            eval_with_arch(&prog, 102, AUDIT_ARCH_X86, [1, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_with_arch(&prog, 102, AUDIT_ARCH_X86, [2, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            eval_with_arch(&prog, 117, AUDIT_ARCH_X86, [1, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_with_arch(&prog, 117, AUDIT_ARCH_X86, [2, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn i386_legacy_multiplexed_conditions_are_rejected() {
         for name in ["socket", "semget"] {
             let sec = Seccomp {
@@ -1447,6 +1657,81 @@ mod tests {
                 error.contains("cannot be represented faithfully"),
                 "{error}"
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn i386_conditioned_subcalls_reject_full_profiles_regardless_of_order_or_action() {
+        // These cases include a valid explicit multiplexer rule.  The
+        // conditioned named subcall must nevertheless reject the *whole*
+        // profile, including when its action happens to equal the default and
+        // would otherwise be discarded during rule expansion.
+        for (explicit_name, subcall_name, default_action, subcall_action) in [
+            ("socketcall", "socket", "SCMP_ACT_ALLOW", "SCMP_ACT_ALLOW"),
+            ("socketcall", "socket", "SCMP_ACT_ERRNO", "SCMP_ACT_ALLOW"),
+            ("ipc", "semget", "SCMP_ACT_ERRNO", "SCMP_ACT_ERRNO"),
+            ("ipc", "semget", "SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO"),
+        ] {
+            let explicit_action = if default_action == "SCMP_ACT_ALLOW" {
+                "SCMP_ACT_ERRNO"
+            } else {
+                "SCMP_ACT_ALLOW"
+            };
+            for subcall_first in [false, true] {
+                let explicit = SeccompSyscall {
+                    names: vec![explicit_name.to_owned()],
+                    action: explicit_action.to_owned(),
+                    errno: (explicit_action == "SCMP_ACT_ERRNO").then_some(13),
+                    // Explicit raw multiplexer rules are representable and may
+                    // have their own conditions.
+                    args: vec![crate::config::SeccompArg {
+                        index: 0,
+                        value: if explicit_name == "socketcall" { 1 } else { 2 },
+                        value_two: 0,
+                        op: "SCMP_CMP_EQ".to_owned(),
+                    }],
+                };
+                let subcall = SeccompSyscall {
+                    names: vec![subcall_name.to_owned()],
+                    action: subcall_action.to_owned(),
+                    errno: if subcall_action == "SCMP_ACT_ERRNO" {
+                        // Match the default's embedded errno in the
+                        // redundant-action case, so rule expansion would have
+                        // dropped this entry before the prevalidation fix.
+                        Some(if default_action == "SCMP_ACT_ERRNO" {
+                            1
+                        } else {
+                            13
+                        })
+                    } else {
+                        None
+                    },
+                    args: vec![crate::config::SeccompArg {
+                        index: 0,
+                        value: 1,
+                        value_two: 0,
+                        op: "SCMP_CMP_EQ".to_owned(),
+                    }],
+                };
+                let sec = Seccomp {
+                    default_action: default_action.to_owned(),
+                    default_errno: (default_action == "SCMP_ACT_ERRNO").then_some(1),
+                    architectures: vec!["SCMP_ARCH_X86".to_owned()],
+                    syscalls: if subcall_first {
+                        vec![subcall, explicit]
+                    } else {
+                        vec![explicit, subcall]
+                    },
+                    ..Seccomp::default()
+                };
+                let error = compile(&sec, false).unwrap_err().to_string();
+                assert!(error.contains(subcall_name), "{error}");
+                assert!(
+                    error.contains("cannot be represented faithfully"),
+                    "{error}"
+                );
+            }
         }
     }
 
@@ -1497,6 +1782,37 @@ mod tests {
         assert_eq!(eval(&prog, socket, [2, 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
         assert_eq!(
             eval(&prog, socket, [1, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
+    }
+
+    #[test]
+    fn native_ipc_argument_conditions_are_preserved() {
+        let sec = Seccomp {
+            default_action: "SCMP_ACT_ERRNO".to_owned(),
+            default_errno: Some(1),
+            syscalls: vec![SeccompSyscall {
+                names: vec!["semget".to_owned()],
+                action: "SCMP_ACT_ALLOW".to_owned(),
+                args: vec![crate::config::SeccompArg {
+                    // `semget(key, nsems, semflg)`: permit one key only.
+                    index: 0,
+                    value: 0x1234,
+                    value_two: 0,
+                    op: "SCMP_CMP_EQ".to_owned(),
+                }],
+                ..SeccompSyscall::default()
+            }],
+            ..Seccomp::default()
+        };
+        let prog = compile(&sec, false).unwrap();
+        let semget = syscall_nr("semget").unwrap();
+        assert_eq!(
+            eval(&prog, semget, [0x1234, 1, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval(&prog, semget, [0x1235, 1, 0, 0, 0, 0]),
             SECCOMP_RET_ERRNO | 1
         );
     }
@@ -1581,7 +1897,6 @@ mod tests {
         assert!(compile(&sec, false).is_err());
     }
 
-
     // ---- argument filters (SEC-3) ------------------------------------------
 
     /// Minimal classic-BPF interpreter for the instructions `compile` emits,
@@ -1611,16 +1926,32 @@ mod tests {
                     pc += ins.k as usize;
                 }
                 JEQ_K => {
-                    pc += if a == ins.k { ins.jt as usize } else { ins.jf as usize };
+                    pc += if a == ins.k {
+                        ins.jt as usize
+                    } else {
+                        ins.jf as usize
+                    };
                 }
                 JGT_K => {
-                    pc += if a > ins.k { ins.jt as usize } else { ins.jf as usize };
+                    pc += if a > ins.k {
+                        ins.jt as usize
+                    } else {
+                        ins.jf as usize
+                    };
                 }
                 JGE_K => {
-                    pc += if a >= ins.k { ins.jt as usize } else { ins.jf as usize };
+                    pc += if a >= ins.k {
+                        ins.jt as usize
+                    } else {
+                        ins.jf as usize
+                    };
                 }
                 JSET_K => {
-                    pc += if a & ins.k != 0 { ins.jt as usize } else { ins.jf as usize };
+                    pc += if a & ins.k != 0 {
+                        ins.jt as usize
+                    } else {
+                        ins.jf as usize
+                    };
                 }
                 ALU_AND_K => {
                     a &= ins.k;
@@ -1653,8 +1984,7 @@ mod tests {
             ..Seccomp::default()
         };
         let prog = compile(&sec, false).unwrap();
-        eval(&prog, syscall_nr("getpid").unwrap(), [arg, 0, 0, 0, 0, 0])
-            == (SECCOMP_RET_ERRNO | 1)
+        eval(&prog, syscall_nr("getpid").unwrap(), [arg, 0, 0, 0, 0, 0]) == (SECCOMP_RET_ERRNO | 1)
     }
 
     #[test]
@@ -1708,9 +2038,18 @@ mod tests {
             ..Seccomp::default()
         };
         let prog = compile(&sec, false).unwrap();
-        assert_eq!(eval(&prog, getpid, [0x12cd, 0, 0, 0, 0, 0]), SECCOMP_RET_ERRNO | 1);
-        assert_eq!(eval(&prog, getpid, [0x12ab, 0, 0, 0, 0, 0]), SECCOMP_RET_ERRNO | 1);
-        assert_eq!(eval(&prog, getpid, [0x11cd, 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            eval(&prog, getpid, [0x12cd, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            eval(&prog, getpid, [0x12ab, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            eval(&prog, getpid, [0x11cd, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
         // A mask spanning both words: mask 0x1_0000_00ff, datum 0x1_0000_00ab.
         let sec = Seccomp {
             default_action: "SCMP_ACT_ALLOW".to_owned(),
@@ -1723,32 +2062,54 @@ mod tests {
             ..Seccomp::default()
         };
         let prog = compile(&sec, false).unwrap();
-        assert_eq!(eval(&prog, getpid, [0x1_0000_00ab, 0, 0, 0, 0, 0]), SECCOMP_RET_ERRNO | 1);
+        assert_eq!(
+            eval(&prog, getpid, [0x1_0000_00ab, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
         // High word mismatch.
-        assert_eq!(eval(&prog, getpid, [0x0_0000_00ab, 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            eval(&prog, getpid, [0x0_0000_00ab, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
         // Low word mismatch.
-        assert_eq!(eval(&prog, getpid, [0x1_0000_00ac, 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            eval(&prog, getpid, [0x1_0000_00ac, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
     }
 
     #[test]
     fn unconditional_jump_offsets_use_k() {
-        let sec = Seccomp {
-            default_action: "SCMP_ACT_ALLOW".to_owned(),
-            syscalls: vec![rule("SCMP_CMP_NE", 0, 7, 0)],
-            ..Seccomp::default()
-        };
-        let prog = compile(&sec, false).unwrap();
+        // Compile one rule block directly so the only BPF_JA is NE's
+        // equal-pair miss branch, not an ABI dispatcher branch.
+        let prog = compile_arch_block(
+            &[(
+                syscall_nr("getpid").unwrap(),
+                SECCOMP_RET_ERRNO | 1,
+                vec![Cond {
+                    index: 0,
+                    op: ARG_CMP_NE,
+                    value: 7,
+                    mask: 0,
+                }],
+            )],
+            SECCOMP_RET_ALLOW,
+        )
+        .unwrap();
 
         // A NE condition has one unconditional branch for the equal-pair
         // miss. Classic BPF reads that branch distance from `k`; `jt` and
         // `jf` must remain unused for BPF_JA.
-        let ja = prog
+        let jas: Vec<_> = prog
             .iter()
-            .find(|ins| ins.code == JA && ins.k != 0)
-            .expect("NE miss jump");
+            .enumerate()
+            .filter(|(_, ins)| ins.code == JA)
+            .collect();
+        assert_eq!(jas.len(), 1, "single NE block must contain one BPF_JA");
+        let (at, ja) = jas[0];
         assert_eq!(ja.jt, 0);
         assert_eq!(ja.jf, 0);
-        assert!(ja.k > 0);
+        assert_eq!(bpf_target(at, ja.k as usize).unwrap(), prog.len() - 1);
     }
 
     #[test]
@@ -1779,7 +2140,10 @@ mod tests {
         let socket = syscall_nr("socket").unwrap();
         let getpid = syscall_nr("getpid").unwrap();
         // Both conditions match -> blocked.
-        assert_eq!(eval(&prog, socket, [16, 0, 9, 0, 0, 0]), SECCOMP_RET_ERRNO | 1);
+        assert_eq!(
+            eval(&prog, socket, [16, 0, 9, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
         // One mismatch -> allowed (AND).
         assert_eq!(eval(&prog, socket, [16, 0, 8, 0, 0, 0]), SECCOMP_RET_ALLOW);
         assert_eq!(eval(&prog, socket, [2, 0, 9, 0, 0, 0]), SECCOMP_RET_ALLOW);
@@ -1817,24 +2181,32 @@ mod tests {
         let prog = compile(&sec, false).unwrap();
         let personality = syscall_nr("personality").unwrap();
         let getpid = syscall_nr("getpid").unwrap();
-        assert_eq!(eval(&prog, personality, [0, 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
-        assert_eq!(eval(&prog, personality, [8, 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            eval(&prog, personality, [0, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval(&prog, personality, [8, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
         // OR, not AND: 8 does not have to equal 0 too.
         assert_eq!(
             eval(&prog, personality, [1, 0, 0, 0, 0, 0]),
             SECCOMP_RET_ERRNO | 1
         );
         // Unrelated syscalls still hit the default deny.
-        assert_eq!(eval(&prog, getpid, [0, 0, 0, 0, 0, 0]), SECCOMP_RET_ERRNO | 1);
+        assert_eq!(
+            eval(&prog, getpid, [0, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ERRNO | 1
+        );
     }
 
     #[test]
-    fn kubernetes_default_profile_argument_rules() {
-        // The argument-bearing rules of the containers/Kubernetes default
-        // seccomp profile (`/usr/share/containers/seccomp.json`), carried
-        // verbatim. Before argument filters were implemented, loading this
-        // profile failed outright ("seccomp argument filters are not
-        // implemented"); this is the regression coverage for that.
+    fn synthetic_containers_profile_argument_rule_shapes() {
+        // This is a deliberately reduced synthetic fixture derived from
+        // argument-rule shapes in containers' default profile. It omits the
+        // profile's capability selectors and non-argument rules, so it is NOT
+        // evidence of complete Kubernetes or containers-profile compatibility.
         let json = r#"{
             "ociVersion": "1.0.0",
             "linux": {
