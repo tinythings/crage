@@ -230,7 +230,13 @@ impl Bus {
     fn write_all(&self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             // SAFETY: raw write to our connected socket.
-            let n = unsafe { sys::write(self.fd, data.as_ptr() as *const core::ffi::c_void, data.len()) };
+            let n = unsafe {
+                sys::write(
+                    self.fd,
+                    data.as_ptr() as *const core::ffi::c_void,
+                    data.len(),
+                )
+            };
             if n > 0 {
                 data = &data[n as usize..];
             } else if n < 0 && sys::errno() == sys::EINTR {
@@ -308,7 +314,11 @@ impl Bus {
         addr.sun_path[..bytes.len()].copy_from_slice(bytes);
         // SAFETY: valid sockaddr_un of computed length.
         let r = unsafe {
-            sys::connect(fd, &addr as *const _ as *const core::ffi::c_void, (2 + bytes.len() + 1) as u32)
+            sys::connect(
+                fd,
+                &addr as *const _ as *const core::ffi::c_void,
+                (2 + bytes.len() + 1) as u32,
+            )
         };
         if r < 0 {
             let e = sys::errno();
@@ -333,7 +343,10 @@ impl Bus {
             &[],
         )?;
         if reply.is_error {
-            return Err(CrageError::new(0, format!("dbus Hello: {}", reply.error_name)));
+            return Err(CrageError::new(
+                0,
+                format!("dbus Hello: {}", reply.error_name),
+            ));
         }
         Ok(())
     }
@@ -351,7 +364,10 @@ impl Bus {
         self.write_all(format!("AUTH EXTERNAL {hex}\r\n").as_bytes())?;
         let reply = self.read_line()?;
         if !reply.starts_with("OK") {
-            return Err(CrageError::new(0, format!("dbus auth rejected: {}", reply.trim())));
+            return Err(CrageError::new(
+                0,
+                format!("dbus auth rejected: {}", reply.trim()),
+            ));
         }
         self.write_all(b"BEGIN\r\n")?;
         Ok(())
@@ -416,7 +432,8 @@ impl Bus {
             self.read_exact(&mut fixed)?;
             let msg_type = fixed[1];
             let body_len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
-            let fields_len = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
+            let fields_len =
+                u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
             let mut header_fields = vec![0u8; fields_len];
             self.read_exact(&mut header_fields)?;
             // Pad to 8-byte boundary (offset 16 + fields_len).
@@ -473,7 +490,11 @@ impl Bus {
                 let msg = rb.string();
                 return Ok(Reply {
                     is_error: true,
-                    error_name: if error_name.is_empty() { "error".into() } else { error_name },
+                    error_name: if error_name.is_empty() {
+                        "error".into()
+                    } else {
+                        error_name
+                    },
                     signature: msg,
                     body,
                 });
