@@ -97,7 +97,8 @@ unsafe fn inject_fds(targets: &[i32]) {
 
 fn parse_pid(stdout: &[u8]) -> i32 {
     let s = String::from_utf8_lossy(stdout);
-    s.split("\"pid\"").nth(1)
+    s.split("\"pid\"")
+        .nth(1)
         .and_then(|r| r.split(':').nth(1))
         .and_then(|r| {
             r.trim_start()
@@ -125,8 +126,10 @@ fn list_fds(pid: i32) -> Vec<i32> {
 
 fn state_pid(run: &Path, id: &str) -> i32 {
     let out = Command::new(BIN)
-        .arg("--root").arg(run)
-        .arg("state").arg(id)
+        .arg("--root")
+        .arg(run)
+        .arg("state")
+        .arg(id)
         .output()
         .expect("state");
     parse_pid(&out.stdout)
@@ -149,8 +152,12 @@ fn created_init_drops_injected_descriptors() {
     let injected: [i32; 5] = [3, 1024, 1025, 4096, 65536];
 
     let mut cmd = Command::new(BIN);
-    cmd.arg("--root").arg(&run)
-        .arg("create").arg("-b").arg(&bundle).arg("fd1");
+    cmd.arg("--root")
+        .arg(&run)
+        .arg("create")
+        .arg("-b")
+        .arg(&bundle)
+        .arg("fd1");
     // SAFETY: `inject_fds` only calls async-signal-safe raw syscalls.
     unsafe {
         cmd.pre_exec(move || {
@@ -173,13 +180,22 @@ fn created_init_drops_injected_descriptors() {
 
     // Synchronization descriptors survived: the lifecycle still completes.
     assert!(Command::new(BIN)
-        .arg("--root").arg(&run)
-        .arg("start").arg("fd1")
-        .status().unwrap().success());
+        .arg("--root")
+        .arg(&run)
+        .arg("start")
+        .arg("fd1")
+        .status()
+        .unwrap()
+        .success());
     assert!(Command::new(BIN)
-        .arg("--root").arg(&run)
-        .arg("delete").arg("-f").arg("fd1")
-        .status().unwrap().success());
+        .arg("--root")
+        .arg(&run)
+        .arg("delete")
+        .arg("-f")
+        .arg("fd1")
+        .status()
+        .unwrap()
+        .success());
 }
 
 /// Descriptor visibility inside a real container payload: the payload lists its
@@ -203,8 +219,12 @@ fn payload_does_not_see_injected_descriptors() {
     let injected: [i32; 4] = [1024, 1025, 4096, 65536];
 
     let mut cmd = Command::new(BIN);
-    cmd.arg("--root").arg(&run)
-        .arg("run").arg("-b").arg(&bundle).arg("fd2");
+    cmd.arg("--root")
+        .arg(&run)
+        .arg("run")
+        .arg("-b")
+        .arg(&bundle)
+        .arg("fd2");
     // SAFETY: see above.
     unsafe {
         cmd.pre_exec(move || {
@@ -222,12 +242,12 @@ fn payload_does_not_see_injected_descriptors() {
         .filter_map(|s| s.parse::<i32>().ok())
         .collect();
     for t in injected {
-        assert!(
-            !fds.contains(&t),
-            "fd {t} visible in payload: {listing:?}"
-        );
+        assert!(!fds.contains(&t), "fd {t} visible in payload: {listing:?}");
     }
-    assert!(fds.contains(&0) && fds.contains(&1) && fds.contains(&2), "stdio missing: {listing:?}");
+    assert!(
+        fds.contains(&0) && fds.contains(&1) && fds.contains(&2),
+        "stdio missing: {listing:?}"
+    );
     // Only stdio plus the transient directory fd of `ls` may be present.
     assert!(
         fds.iter().all(|f| *f <= 3),
