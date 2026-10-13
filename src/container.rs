@@ -59,8 +59,8 @@ impl InitSpec {
         }
         let exec = CString::new(args[0].as_bytes())
             .map_err(|_| CrageError::new(0, "argv[0] contains NUL"))?;
-        let cwd = CString::new(cwd.as_bytes())
-            .map_err(|_| CrageError::new(0, "cwd contains NUL"))?;
+        let cwd =
+            CString::new(cwd.as_bytes()).map_err(|_| CrageError::new(0, "cwd contains NUL"))?;
         let exec_fifo = CString::new(exec_fifo.as_os_str().as_encoded_bytes())
             .map_err(|_| CrageError::new(0, "exec.fifo path contains NUL"))?;
         let bundle = CString::new(bundle.as_os_str().as_encoded_bytes())
@@ -144,7 +144,8 @@ impl InitSpec {
         // `startContainer` hooks run in-container after the fifo release, before
         // exec (`hooks.md` §7.1).
         if !self.start_container_hooks.is_empty() {
-            if crate::hooks::run_child_all(&self.start_container_hooks, state, &self.bundle).is_err()
+            if crate::hooks::run_child_all(&self.start_container_hooks, state, &self.bundle)
+                .is_err()
             {
                 // SAFETY: in-container hook failure aborts the init.
                 unsafe { sys::_exit(1) }
@@ -218,17 +219,19 @@ pub fn build_setup(
         .linux
         .as_ref()
         .and_then(|l| l.rootfs_propagation.as_deref());
-    let rootfs_setup = rootfs::RootfsSetup::new(rootfs_path, config.root.as_ref().map(|r| r.readonly).unwrap_or(false), propagation, no_pivot)?;
+    let rootfs_setup = rootfs::RootfsSetup::new(
+        rootfs_path,
+        config.root.as_ref().map(|r| r.readonly).unwrap_or(false),
+        propagation,
+        no_pivot,
+    )?;
 
     let (masked, readonly) = match &config.linux {
         Some(l) => (l.masked_paths.clone(), l.readonly_paths.clone()),
         None => (Vec::new(), Vec::new()),
     };
-    let mount_table = mounts::MountTable::new(
-        config.mounts.as_deref().unwrap_or(&[]),
-        &masked,
-        &readonly,
-    )?;
+    let mount_table =
+        mounts::MountTable::new(config.mounts.as_deref().unwrap_or(&[]), &masked, &readonly)?;
 
     let caps = credentials::parse_capabilities(&process.capabilities)?;
     let credentials = credentials::CredentialSetup {
@@ -247,12 +250,15 @@ pub fn build_setup(
         container_uid: process.user.uid,
         container_gid: process.user.gid,
         additional_gids: process.user.additional_gids.clone(),
-        keep_original_groups: config.annotation("run.oci.keep_original_groups").map(str::to_owned),
+        keep_original_groups: config
+            .annotation("run.oci.keep_original_groups")
+            .map(str::to_owned),
         skip_idmap_helpers: false,
     };
 
     let create_container_hooks = crate::hooks::build_all(&config.hooks.create_container)?;
-    let start_container_hooks = crate::hooks::build_all(&config.hooks.start_container)?;    let init = InitSpec::new(
+    let start_container_hooks = crate::hooks::build_all(&config.hooks.start_container)?;
+    let init = InitSpec::new(
         &process.args,
         &process.env,
         &process.cwd,
@@ -344,17 +350,17 @@ fn prepare_cgroup(
         .linux
         .as_ref()
         .and_then(|l| l.cgroups_path.as_deref());
-    let cgroup = match cgroups::mode().and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode))
-    {
-        Ok(cgroup) => cgroup,
-        Err(e) => {
-            if cgroups::Cgroup::can_ignore_errors(cgroups_path) {
-                log::warning(format_args!("cgroup setup skipped: {e}"));
-                return Ok((None, None));
+    let cgroup =
+        match cgroups::mode().and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode)) {
+            Ok(cgroup) => cgroup,
+            Err(e) => {
+                if cgroups::Cgroup::can_ignore_errors(cgroups_path) {
+                    log::warning(format_args!("cgroup setup skipped: {e}"));
+                    return Ok((None, None));
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-    };
+        };
     let dirfd = match cgroup.open_dirfd() {
         Ok(fd) => Some(fd),
         Err(e) => {
@@ -476,7 +482,13 @@ fn host_prestart_sync(
 }
 
 /// Build the state JSON for a host hook at `status`.
-fn host_hook_state(ctx: &Context, config: &Config, pid: i32, rootfs: &Path, status: &str) -> String {
+fn host_hook_state(
+    ctx: &Context,
+    config: &Config,
+    pid: i32,
+    rootfs: &Path,
+    status: &str,
+) -> String {
     crate::hooks::state_json(
         &ctx.id,
         pid,
@@ -538,9 +550,8 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
             format!("cannot read `{}`", ctx.config_path.display()),
         )
     })?;
-    std::fs::write(dir.join(status::CONFIG_FILE), raw).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "cannot copy config file")
-    })?;
+    std::fs::write(dir.join(status::CONFIG_FILE), raw)
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot copy config file"))?;
 
     // Create the exec fifo before the init can open it.
     let fifo = status::exec_fifo_path(&run_dir, &ctx.id);
@@ -613,7 +624,13 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         armed: true,
     };
 
-    let spawned = match spawn_init_with(&plan, Some(&setup), cgroup_fd, CloneStrategy::Auto, dummy_entry) {
+    let spawned = match spawn_init_with(
+        &plan,
+        Some(&setup),
+        cgroup_fd,
+        CloneStrategy::Auto,
+        dummy_entry,
+    ) {
         Ok(spawned) => spawned,
         Err(e) => {
             if let Some(fd) = cgroup_fd {
@@ -686,9 +703,9 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         // Carry the host terminal's initial window size into the container.
         crate::terminal::copy_winsize(0, m);
         if let Some(path) = &ctx.console_socket {
-            let path = path.to_str().ok_or_else(|| {
-                CrageError::new(0, "console socket path is not valid UTF-8")
-            })?;
+            let path = path
+                .to_str()
+                .ok_or_else(|| CrageError::new(0, "console socket path is not valid UTF-8"))?;
             let sock = crate::terminal::connect_console_socket(path)?;
             let result = crate::terminal::send_master(sock, m);
             // SAFETY: close the console socket and our master copy.
@@ -705,7 +722,9 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         }
     }
 
-    let start_time = liveness::read_pid_stat(pid).map(|s| s.start_time).unwrap_or(0);
+    let start_time = liveness::read_pid_stat(pid)
+        .map(|s| s.start_time)
+        .unwrap_or(0);
     let st = Status {
         pid,
         process_start_time: start_time,
@@ -746,13 +765,7 @@ pub fn start(ctx: &Context) -> Result<()> {
     // `poststart` (host, status `running`).
     if let Ok(config) = Config::load_file(&run_dir.join(&ctx.id).join(status::CONFIG_FILE)) {
         if !config.hooks.poststart.is_empty() {
-            let state = host_hook_state(
-                ctx,
-                &config,
-                st.pid,
-                Path::new(&st.rootfs),
-                "running",
-            );
+            let state = host_hook_state(ctx, &config, st.pid, Path::new(&st.rootfs), "running");
             let out = FdGuard(crate::hooks::open_output(
                 config.annotation("run.oci.hooks.stdout"),
             )?);
@@ -940,7 +953,11 @@ fn ns_flag(name: &str) -> i32 {
 /// `setns(CLONE_NEWUSER)` the process cannot re-acquire `CAP_SYS_ADMIN` in the
 /// ancestor user namespace — the kernel returns `EPERM`. This is what made
 /// rootless `exec` fail against the benchmark bundle.
-pub fn exec(ctx: &Context, config: &crate::config::Config, process: &crate::config::Process) -> Result<i32> {
+pub fn exec(
+    ctx: &Context,
+    config: &crate::config::Config,
+    process: &crate::config::Process,
+) -> Result<i32> {
     let run_dir = ctx.run_dir();
     let st = status::read_status(&run_dir, &ctx.id)?;
     if !liveness::is_container_running(st.pid, st.process_start_time)? {
@@ -974,7 +991,11 @@ pub fn exec(ctx: &Context, config: &crate::config::Config, process: &crate::conf
             } else {
                 // The kernel names the mount namespace `mnt` (`/proc/<pid>/ns/mnt`),
                 // while the OCI type is `mount`.
-                let ns_name = if entry.typ == "mount" { "mnt" } else { &entry.typ };
+                let ns_name = if entry.typ == "mount" {
+                    "mnt"
+                } else {
+                    &entry.typ
+                };
                 std::borrow::Cow::Owned(format!("/proc/{}/ns/{}", st.pid, ns_name))
             };
             let Ok(path_c) = CString::new(path.as_bytes()) else {
@@ -1357,4 +1378,3 @@ pub fn os_to_string(value: &OsStr) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| CrageError::new(0, "value is not valid UTF-8"))
 }
-
