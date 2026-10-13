@@ -3,11 +3,11 @@
 //! Spec: `cli.md` §2.4, `cgroup-resources.md`. Uses the cgroup-resources layer
 //! (T015). Requires the resource controllers to be delegated.
 
+use crate::cgroup_resources;
 use crate::cli::Global;
 use crate::commands::args::Scanned;
 use crate::commands::lifecycle;
 use crate::config;
-use crate::cgroup_resources;
 use crate::error::{CrageError, Result};
 use crate::status;
 use std::path::Path;
@@ -24,7 +24,9 @@ fn parse_int(scanned: &Scanned, long: &str) -> Result<Option<i64>> {
 }
 
 fn parse_str(scanned: &Scanned, long: &str) -> Option<String> {
-    scanned.value(long).map(|s| s.to_string_lossy().into_owned())
+    scanned
+        .value(long)
+        .map(|s| s.to_string_lossy().into_owned())
 }
 
 fn resources_from_flags(scanned: &Scanned) -> Result<config::Resources> {
