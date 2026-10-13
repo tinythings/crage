@@ -281,7 +281,9 @@ impl<'a> Parser<'a> {
     fn parse_hex4(&mut self) -> Result<u32, JsonError> {
         let mut value = 0u32;
         for _ in 0..4 {
-            let b = self.bump().ok_or_else(|| self.error("truncated unicode escape"))?;
+            let b = self
+                .bump()
+                .ok_or_else(|| self.error("truncated unicode escape"))?;
             let digit = (b as char)
                 .to_digit(16)
                 .ok_or_else(|| self.error("invalid unicode escape"))?;
