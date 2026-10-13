@@ -9,6 +9,7 @@
 
 use crate::error::{CrageError, Result};
 use crate::process::{ChildError, ChildResult};
+use crate::spec::{detect_cgroup_mode, CgroupMode};
 use crate::sys;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -54,6 +55,14 @@ pub const MS_STRICTATIME: u64 = 1 << 24;
 
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;
+/// `ENOTDIR` (append to non-directory resolved via `O_DIRECTORY`).
+const ENOTDIR: i32 = 20;
+/// `O_PATH`.
+const O_PATH: i32 = 0o10000000;
+/// `O_DIRECTORY`.
+const O_DIRECTORY: i32 = 0o200000;
+/// `O_CLOEXEC`.
+const O_CLOEXEC: i32 = 0o2000000;
 
 /// `MS_*` bits with a 1:1 `MOUNT_ATTR_*` equivalent.
 const MOUNT_ATTR_MASK: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
@@ -296,6 +305,16 @@ fn validate_confined_path(kind: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Filesystem type and source for an OCI `type: "cgroup"` mount, selected by
+/// the host hierarchy mode (`mounts.md` §7.8): `cgroup2` on a unified host,
+/// otherwise the config's v1 `cgroup` type/source (`None` keeps them).
+fn cgroup_kind_for(mode: CgroupMode) -> Option<&'static str> {
+    match mode {
+        CgroupMode::Unified => Some("cgroup2"),
+        CgroupMode::Hybrid | CgroupMode::Legacy => None,
+    }
+}
+
 impl MountTable {
     /// Build the table from a config's mounts and path lists.
     pub fn new(
@@ -303,6 +322,16 @@ impl MountTable {
         masked_paths: &[String],
         readonly_paths: &[String],
     ) -> Result<MountTable> {
+        // `type: "cgroup"` selects the host hierarchy (`mounts.md` §7.8):
+        // cgroup2 on a unified host, the config's v1 type elsewhere. Detection
+        // runs once and only when a cgroup mount is requested; a detection
+        // failure propagates (never silently falls back to v1).
+        let cgroup_mode = if mounts.iter().any(|m| m.typ.as_deref() == Some("cgroup")) {
+            Some(detect_cgroup_mode()?)
+        } else {
+            None
+        };
+
         let mut entries = Vec::with_capacity(mounts.len());
         for mount in mounts {
             validate_confined_path("mount destination", &mount.destination)?;
@@ -337,10 +366,24 @@ impl MountTable {
                 _ => true,
             };
 
+            // A v2 `cgroup2` mount always uses `cgroup2` as both fstype and
+            // source; flags, data, order and bind semantics are preserved.
+            let cgroup_kind = if mount.typ.as_deref() == Some("cgroup") && !parsed.bind {
+                cgroup_mode.and_then(cgroup_kind_for)
+            } else {
+                None
+            };
+
             entries.push(MountEntry {
                 destination: to_cstring(&mount.destination),
-                source: mount.source.as_deref().map(to_cstring),
-                fstype: mount.typ.as_deref().map(to_cstring),
+                source: match cgroup_kind {
+                    Some(kind) => Some(to_cstring(kind)),
+                    None => mount.source.as_deref().map(to_cstring),
+                },
+                fstype: match cgroup_kind {
+                    Some(kind) => Some(to_cstring(kind)),
+                    None => mount.typ.as_deref().map(to_cstring),
+                },
                 flags: parsed.flags,
                 propagation: parsed.propagation,
                 data: to_cstring(&parsed.data),
@@ -563,28 +606,90 @@ pub fn apply(table: &MountTable, rootfs: &CStr) -> ChildResult<()> {
         }
     }
 
-    // Masked paths: an empty read-only tmpfs over the target.
+    // Masked paths (`mounts.md` §7.6): directories get an empty read-only
+    // tmpfs; files are masked by binding a read-only `/dev/null` over them
+    // (`linux.c:1352`). Missing targets are skipped.
     for masked in &table.masked_paths {
         let target = join_path(&mut buf, rootfs, masked).ok_or(ChildError {
             errno: 0,
             msg: "masked path too long",
         })?;
-        ensure_dir(target)?;
-        // SAFETY: raw tmpfs mount.
-        let r = unsafe {
-            sys::mount(
-                b"tmpfs\0".as_ptr() as *const c_char,
-                target.as_ptr(),
-                b"tmpfs\0".as_ptr() as *const c_char,
-                MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                b"size=0k\0".as_ptr() as *const core::ffi::c_void,
-            )
-        };
-        if r < 0 && sys::errno() != ENOENT {
+        // Distinguish a directory target from a file target without modifying
+        // anything: `O_PATH | O_DIRECTORY` succeeds only for directories
+        // (`ENOTDIR` means the target exists but is not a directory).
+        // SAFETY: raw probe open on a NUL-terminated path.
+        let probe = unsafe { sys::open(target.as_ptr(), O_PATH | O_DIRECTORY | O_CLOEXEC, 0) };
+        if probe >= 0 {
+            // SAFETY: closing the probe fd.
+            unsafe {
+                sys::close(probe);
+            }
+            ensure_dir(target)?;
+            // SAFETY: raw tmpfs mount.
+            let r = unsafe {
+                sys::mount(
+                    b"tmpfs\0".as_ptr() as *const c_char,
+                    target.as_ptr(),
+                    b"tmpfs\0".as_ptr() as *const c_char,
+                    MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                    b"size=0k\0".as_ptr() as *const core::ffi::c_void,
+                )
+            };
+            if r < 0 && sys::errno() != ENOENT {
+                return Err(ChildError {
+                    errno: sys::errno(),
+                    msg: "mount masked path",
+                });
+            }
+            continue;
+        }
+        let errno = sys::errno();
+        if errno == ENOENT {
+            continue;
+        }
+        if errno != ENOTDIR {
             return Err(ChildError {
-                errno: sys::errno(),
+                errno,
                 msg: "mount masked path",
             });
+        }
+        // File target: bind the null device over it, then read-only.
+        // SAFETY: raw bind of `/dev/null`.
+        let r = unsafe {
+            sys::mount(
+                b"/dev/null\0".as_ptr() as *const c_char,
+                target.as_ptr(),
+                std::ptr::null(),
+                MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        if r < 0 {
+            let errno = sys::errno();
+            if errno == ENOENT {
+                continue;
+            }
+            return Err(ChildError {
+                errno,
+                msg: "mount masked path",
+            });
+        }
+        match set_mount_attrs(target.as_ptr(), 0, sys::MOUNT_ATTR_RDONLY) {
+            Ok(true) => {}
+            Ok(false) => {
+                if remount_bind_classic(target.as_ptr(), MS_RDONLY, std::ptr::null()) < 0 {
+                    return Err(ChildError {
+                        errno: sys::errno(),
+                        msg: "mount masked path",
+                    });
+                }
+            }
+            Err(errno) => {
+                return Err(ChildError {
+                    errno,
+                    msg: "mount masked path",
+                });
+            }
         }
     }
 
@@ -721,5 +826,60 @@ mod tests {
     fn copy_symlink_conflicts_with_nofollow() {
         assert!(parse_options(&["copy-symlink".to_owned(), "src-nofollow".to_owned()]).is_err());
         assert!(parse_options(&["copy-symlink".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn cgroup_kind_follows_mode() {
+        assert_eq!(cgroup_kind_for(CgroupMode::Unified), Some("cgroup2"));
+        assert_eq!(cgroup_kind_for(CgroupMode::Hybrid), None);
+        assert_eq!(cgroup_kind_for(CgroupMode::Legacy), None);
+    }
+
+    /// CB-B006: the K3s workload `/sys/fs/cgroup` mount (`type: "cgroup"`)
+    /// must become a `cgroup2` mount on a unified host and keep the v1 type
+    /// on hybrid/legacy hosts, with flags and data unchanged.
+    #[test]
+    fn k3s_cgroup_mount_follows_detected_mode() {
+        let mount = crate::config::Mount {
+            destination: "/sys/fs/cgroup".to_owned(),
+            typ: Some("cgroup".to_owned()),
+            source: Some("cgroup".to_owned()),
+            options: ["nosuid", "noexec", "nodev", "relatime", "ro"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+        let table = MountTable::new(&[mount], &[], &[]).unwrap();
+        let entry = &table.entries[0];
+        assert_eq!(
+            entry.flags,
+            MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RELATIME
+        );
+        assert_eq!(entry.data.to_str().unwrap(), "");
+        let fstype = entry.fstype.as_ref().unwrap().to_str().unwrap();
+        let source = entry.source.as_ref().unwrap().to_str().unwrap();
+        match detect_cgroup_mode().unwrap() {
+            CgroupMode::Unified => {
+                assert_eq!(fstype, "cgroup2");
+                assert_eq!(source, "cgroup2");
+            }
+            CgroupMode::Hybrid | CgroupMode::Legacy => {
+                assert_eq!(fstype, "cgroup");
+                assert_eq!(source, "cgroup");
+            }
+        }
+    }
+
+    #[test]
+    fn non_cgroup_mount_is_unchanged() {
+        let mount = crate::config::Mount {
+            destination: "/proc".to_owned(),
+            typ: Some("proc".to_owned()),
+            source: Some("proc".to_owned()),
+            options: Vec::new(),
+        };
+        let table = MountTable::new(&[mount], &[], &[]).unwrap();
+        let entry = &table.entries[0];
+        assert_eq!(entry.fstype.as_ref().unwrap().to_str().unwrap(), "proc");
+        assert_eq!(entry.source.as_ref().unwrap().to_str().unwrap(), "proc");
     }
 }
