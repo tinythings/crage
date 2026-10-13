@@ -85,7 +85,10 @@ fn unknown_command_exits_one() {
     let out = run(&["bogus"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown command `bogus`"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown command `bogus`"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -180,9 +183,15 @@ fn state_reports_stopped_for_dead_pid() {
     let out = run(&["--root", root, "state", "demo"]);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"status\": \"stopped\""), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"status\": \"stopped\""),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("\"pid\": 0"), "stdout: {stdout}");
-    assert!(stdout.contains("\"ociVersion\": \"1.0.0\""), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"ociVersion\": \"1.0.0\""),
+        "stdout: {stdout}"
+    );
 }
 
 #[test]
@@ -194,8 +203,14 @@ fn state_reports_running_for_legacy_live_pid() {
     let out = run(&["--root", root, "state", "demo"]);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"status\": \"running\""), "stdout: {stdout}");
-    assert!(stdout.contains(&format!("\"pid\": {pid}")), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"status\": \"running\""),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("\"pid\": {pid}")),
+        "stdout: {stdout}"
+    );
 }
 
 #[test]
@@ -259,11 +274,7 @@ struct Bundle {
 }
 
 fn busybox_bundle(name: &str, args: &[&str]) -> Option<Bundle> {
-    busybox_bundle_ns(
-        name,
-        args,
-        r#"[{"type":"user"},{"type":"mount"}]"#,
-    )
+    busybox_bundle_ns(name, args, r#"[{"type":"user"},{"type":"mount"}]"#)
 }
 
 fn busybox_bundle_ns(name: &str, args: &[&str], namespaces: &str) -> Option<Bundle> {
@@ -320,12 +331,7 @@ fn busybox_bundle_full(
 }
 
 fn state_of(b: &Bundle, id: &str) -> String {
-    let out = run(&[
-        "--root",
-        b.run.to_str().unwrap(),
-        "state",
-        id,
-    ]);
+    let out = run(&["--root", b.run.to_str().unwrap(), "state", id]);
     assert_eq!(out.status.code(), Some(0), "state failed: {:?}", out);
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -474,12 +480,7 @@ fn run_terminal_forwards_stdin() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn crage");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"line1\n")
-        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"line1\n").unwrap();
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "run: {out:?}");
@@ -634,7 +635,11 @@ fn create_terminal_delivers_pty_master() {
         }
         // SAFETY: read into a valid buffer.
         let n = unsafe {
-            sys::read(master, buf.as_mut_ptr() as *mut std::os::raw::c_void, buf.len())
+            sys::read(
+                master,
+                buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                buf.len(),
+            )
         };
         if n <= 0 {
             break;
@@ -679,24 +684,32 @@ fn delete_running_requires_force() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     let id = "f1";
-    assert_eq!(run(&["--root", root, "create", "-b", bundle, id]).status.code(), Some(0));
+    assert_eq!(
+        run(&["--root", root, "create", "-b", bundle, id])
+            .status
+            .code(),
+        Some(0)
+    );
     assert_eq!(run(&["--root", root, "start", id]).status.code(), Some(0));
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // No-force delete of a running (fifo-less) container fails.
     let out = run(&["--root", root, "delete", id]);
-    assert_eq!(out.status.code(), Some(1), "delete without force: {:?}", out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "delete without force: {:?}",
+        out
+    );
 
     // Forced delete succeeds.
-    assert_eq!(run(&["--root", root, "delete", "-f", id]).status.code(), Some(0));
+    assert_eq!(
+        run(&["--root", root, "delete", "-f", id]).status.code(),
+        Some(0)
+    );
     let out = run(&["--root", root, "state", id]);
     assert_eq!(out.status.code(), Some(1));
 }
-
-
-
-
-
 
 // ---- T012 supervision / T013 e2e -----------------------------------------
 
@@ -763,10 +776,20 @@ fn repeated_create_after_delete() {
     let id = "rep1";
     for round in 0..2 {
         let out = run(&["--root", root, "create", "-b", bundle, id]);
-        assert_eq!(out.status.code(), Some(0), "create round {round}: {:?}", out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "create round {round}: {:?}",
+            out
+        );
         assert!(state_of(&b, id).contains("\"status\": \"created\""));
         let out = run(&["--root", root, "delete", "-f", id]);
-        assert_eq!(out.status.code(), Some(0), "delete round {round}: {:?}", out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "delete round {round}: {:?}",
+            out
+        );
         assert_eq!(run(&["--root", root, "state", id]).status.code(), Some(1));
     }
 }
@@ -862,7 +885,9 @@ fn pause_non_running_fails() {
     let id = "pz2";
     // `created` (not started): pause must fail.
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, id]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, id])
+            .status
+            .code(),
         Some(0)
     );
     let out = run(&["--root", root, "pause", id]);
@@ -880,11 +905,15 @@ fn list_quiet_and_json() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "l1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "l1"])
+            .status
+            .code(),
         Some(0)
     );
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "l2"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "l2"])
+            .status
+            .code(),
         Some(0)
     );
 
@@ -913,7 +942,9 @@ fn ps_lists_init_pid() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "ps1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "ps1"])
+            .status
+            .code(),
         Some(0)
     );
     let out = run(&["--root", root, "ps", "ps1"]);
@@ -922,7 +953,14 @@ fn ps_lists_init_pid() {
     assert!(stdout.contains("PID"), "ps output: {stdout}");
     // The init pid must appear.
     let st = std::fs::read_to_string(b.run.join("ps1").join("status")).unwrap();
-    let pid = st.split("\"pid\":").nth(1).unwrap().split(',').next().unwrap().trim();
+    let pid = st
+        .split("\"pid\":")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .trim();
     assert!(stdout.contains(pid), "ps output {stdout} missing pid {pid}");
     let _ = run(&["--root", root, "delete", "-f", "ps1"]);
 }
@@ -935,7 +973,9 @@ fn update_requires_cgroup_and_runs() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "u1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "u1"])
+            .status
+            .code(),
         Some(0)
     );
     // Applying a resource: succeeds only if the controller is delegated; either
@@ -965,7 +1005,9 @@ fn exec_on_created_exits_255() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "e1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "e1"])
+            .status
+            .code(),
         Some(0)
     );
     let out = run(&["--root", root, "exec", "e1", "/busybox", "echo", "hi"]);
@@ -985,7 +1027,9 @@ fn exec_in_running_container() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "run", "-d", "-b", bundle, "er1"]).status.code(),
+        run(&["--root", root, "run", "-d", "-b", bundle, "er1"])
+            .status
+            .code(),
         Some(0)
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1018,13 +1062,17 @@ fn exec_without_net_namespace_succeeds_unprivileged() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "run", "-d", "-b", bundle, "en1"]).status.code(),
+        run(&["--root", root, "run", "-d", "-b", bundle, "en1"])
+            .status
+            .code(),
         Some(0)
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     // The payload's own exit code must propagate (not the runtime's 255).
-    let out = run(&["--root", root, "exec", "en1", "/busybox", "sh", "-c", "exit 3"]);
+    let out = run(&[
+        "--root", root, "exec", "en1", "/busybox", "sh", "-c", "exit 3",
+    ]);
     assert_eq!(
         out.status.code(),
         Some(3),
@@ -1035,7 +1083,15 @@ fn exec_without_net_namespace_succeeds_unprivileged() {
     // The payload must run from the container rootfs with the container's
     // namespaces: `/busybox` exists there and the container has its own UTS
     // namespace while the host's uts ns differs.
-    let out = run(&["--root", root, "exec", "en1", "/busybox", "echo", "from-container"]);
+    let out = run(&[
+        "--root",
+        root,
+        "exec",
+        "en1",
+        "/busybox",
+        "echo",
+        "from-container",
+    ]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1228,8 +1284,10 @@ fn create_reexecutes_from_sealed_image() {
     };
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
-    let Some(t) = strace_crage(&["--root", root, "create", "-b", bundle, "iso-c"], "memfd_create,execveat")
-    else {
+    let Some(t) = strace_crage(
+        &["--root", root, "create", "-b", bundle, "iso-c"],
+        "memfd_create,execveat",
+    ) else {
         return;
     };
     assert!(
@@ -1247,12 +1305,16 @@ fn exec_reexecutes_before_joining_namespaces() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "run", "-d", "-b", bundle, "iso-e"]).status.code(),
+        run(&["--root", root, "run", "-d", "-b", bundle, "iso-e"])
+            .status
+            .code(),
         Some(0)
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let Some(t) = strace_crage(&["--root", root, "exec", "iso-e", "/busybox", "true"], "memfd_create,execveat")
-    else {
+    let Some(t) = strace_crage(
+        &["--root", root, "exec", "iso-e", "/busybox", "true"],
+        "memfd_create,execveat",
+    ) else {
         let _ = run(&["--root", root, "delete", "-f", "iso-e"]);
         return;
     };
@@ -1302,7 +1364,9 @@ fn delete_removes_container_cgroup() {
     let cgdir = cg.join(id);
 
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, id]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, id])
+            .status
+            .code(),
         Some(0)
     );
     assert!(cgdir.is_dir(), "cgroup dir not created: {cgdir:?}");
