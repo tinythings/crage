@@ -30,8 +30,13 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-    } else if scanned.has("process") {
-        return Err(CrageError::new(0, "exec --process is not implemented yet"));
+    } else if let Some(path) = scanned.value("process") {
+        // containerd-shim-runc-v2 invokes `exec --process <process.json> <id>`;
+        // the standalone OCI process document supplies args/env/cwd and the
+        // security fields applied by `container::exec`. Load failures and
+        // unsupported settings are exec runtime errors (exit 255).
+        process = crate::config::load_exec_process(std::path::Path::new(path))
+            .map_err(CrageError::as_exec)?;
     } else {
         return Err(CrageError::usage("`exec` requires a command"));
     }
