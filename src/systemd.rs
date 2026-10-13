@@ -48,13 +48,21 @@ fn write_props(w: &mut Writer, props: &[(String, PVal)]) {
 /// `cgroupsPath` may be `slice:scope`; the default slice is `system.slice`
 /// (root) or `user.slice` (rootless). The default scope is `crage-<id>.scope`.
 pub fn scope_and_slice(id: &str, cgroups_path: Option<&str>, rootless: bool) -> (String, String) {
-    let default_slice = if rootless { "user.slice" } else { "system.slice" };
+    let default_slice = if rootless {
+        "user.slice"
+    } else {
+        "system.slice"
+    };
     match cgroups_path {
         Some(p) if p.contains(':') => {
             let mut it = p.splitn(2, ':');
             let slice = it.next().unwrap_or("");
             let scope = it.next().unwrap_or("");
-            let slice = if slice.is_empty() { default_slice } else { slice };
+            let slice = if slice.is_empty() {
+                default_slice
+            } else {
+                slice
+            };
             (ensure_scope(scope), slice.to_owned())
         }
         Some(p) if !p.is_empty() => (ensure_scope(p), default_slice.to_owned()),
@@ -163,11 +171,19 @@ impl SystemdManager {
         w.str("fail");
         write_props(&mut w, &props);
         w.empty_array_sasv();
-        let reply = self
-            .bus
-            .call(DEST, MGR_PATH, MGR_IFACE, "StartTransientUnit", "ssa(sv)a(sa(sv))", &w.buf)?;
+        let reply = self.bus.call(
+            DEST,
+            MGR_PATH,
+            MGR_IFACE,
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &w.buf,
+        )?;
         if reply.is_error {
-            return Err(CrageError::new(0, format!("StartTransientUnit: {}", reply.signature)));
+            return Err(CrageError::new(
+                0,
+                format!("StartTransientUnit: {}", reply.signature),
+            ));
         }
         self.wait_active(unit, true, 5000)
     }
@@ -178,11 +194,19 @@ impl SystemdManager {
         w.str(unit);
         w.bool(false); // runtime=false
         write_props(&mut w, props);
-        let reply = self
-            .bus
-            .call(DEST, MGR_PATH, MGR_IFACE, "SetUnitProperties", "sba(sv)", &w.buf)?;
+        let reply = self.bus.call(
+            DEST,
+            MGR_PATH,
+            MGR_IFACE,
+            "SetUnitProperties",
+            "sba(sv)",
+            &w.buf,
+        )?;
         if reply.is_error {
-            return Err(CrageError::new(0, format!("SetUnitProperties: {}", reply.signature)));
+            return Err(CrageError::new(
+                0,
+                format!("SetUnitProperties: {}", reply.signature),
+            ));
         }
         Ok(())
     }
@@ -191,7 +215,9 @@ impl SystemdManager {
     pub fn unit_path(&mut self, unit: &str) -> Result<Option<String>> {
         let mut w = Writer::new();
         w.str(unit);
-        let reply = self.bus.call(DEST, MGR_PATH, MGR_IFACE, "GetUnit", "s", &w.buf)?;
+        let reply = self
+            .bus
+            .call(DEST, MGR_PATH, MGR_IFACE, "GetUnit", "s", &w.buf)?;
         if reply.is_error {
             if reply.error_name.contains("NoSuchUnit") {
                 return Ok(None);
@@ -210,7 +236,10 @@ impl SystemdManager {
             .bus
             .call(DEST, path, PROPS_IFACE, "Get", "ss", &w.buf)?;
         if reply.is_error {
-            return Err(CrageError::new(0, format!("Properties.Get: {}", reply.signature)));
+            return Err(CrageError::new(
+                0,
+                format!("Properties.Get: {}", reply.signature),
+            ));
         }
         // body: variant; the string payload follows the signature.
         let mut r = crate::dbus::variant_string(&reply);
@@ -225,9 +254,14 @@ impl SystemdManager {
         let mut w = Writer::new();
         w.str(iface);
         w.str(prop);
-        let reply = self.bus.call(DEST, path, PROPS_IFACE, "Get", "ss", &w.buf)?;
+        let reply = self
+            .bus
+            .call(DEST, path, PROPS_IFACE, "Get", "ss", &w.buf)?;
         if reply.is_error {
-            return Err(CrageError::new(0, format!("Properties.Get: {}", reply.signature)));
+            return Err(CrageError::new(
+                0,
+                format!("Properties.Get: {}", reply.signature),
+            ));
         }
         Bus::reply_variant_u64(&reply)
             .ok_or_else(|| CrageError::new(0, format!("property `{prop}` is not numeric")))
@@ -238,7 +272,9 @@ impl SystemdManager {
         let mut w = Writer::new();
         w.str(unit);
         w.str("replace");
-        let reply = self.bus.call(DEST, MGR_PATH, MGR_IFACE, "StopUnit", "ss", &w.buf)?;
+        let reply = self
+            .bus
+            .call(DEST, MGR_PATH, MGR_IFACE, "StopUnit", "ss", &w.buf)?;
         if reply.is_error {
             return Err(CrageError::new(0, format!("StopUnit: {}", reply.signature)));
         }
@@ -273,7 +309,10 @@ impl SystemdManager {
                 }
             }
             if waited >= timeout_ms {
-                return Err(CrageError::new(0, format!("timed out waiting for `{unit}`")));
+                return Err(CrageError::new(
+                    0,
+                    format!("timed out waiting for `{unit}`"),
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
             waited += 50;
@@ -344,7 +383,11 @@ mod tests {
             ..Resources::default()
         };
         let props = resource_properties(&r);
-        assert!(props.iter().any(|(k, v)| k == "MemoryMax" && *v == PVal::U64(u64::MAX)));
-        assert!(props.iter().any(|(k, v)| k == "TasksMax" && *v == PVal::U64(u64::MAX)));
+        assert!(props
+            .iter()
+            .any(|(k, v)| k == "MemoryMax" && *v == PVal::U64(u64::MAX)));
+        assert!(props
+            .iter()
+            .any(|(k, v)| k == "TasksMax" && *v == PVal::U64(u64::MAX)));
     }
 }
