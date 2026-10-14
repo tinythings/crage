@@ -88,7 +88,11 @@ pub fn state_json(
         if i > 0 {
             ann.push(',');
         }
-        ann.push_str(&format!("{}:{}", crate::json::quote(k), crate::json::quote(v)));
+        ann.push_str(&format!(
+            "{}:{}",
+            crate::json::quote(k),
+            crate::json::quote(v)
+        ));
     }
     ann.push('}');
     format!(

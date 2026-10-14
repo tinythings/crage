@@ -53,13 +53,13 @@ impl Status {
             "\"process-start-time\": {}",
             self.process_start_time
         ));
-        fields.push(format!("\"cgroup-path\": {}", json::quote(&self.cgroup_path)));
+        fields.push(format!(
+            "\"cgroup-path\": {}",
+            json::quote(&self.cgroup_path)
+        ));
         fields.push(format!("\"scope\": {}", json::quote(&self.scope)));
         fields.push(format!("\"rootfs\": {}", json::quote(&self.rootfs)));
-        fields.push(format!(
-            "\"systemd-cgroup\": {}",
-            self.systemd_cgroup
-        ));
+        fields.push(format!("\"systemd-cgroup\": {}", self.systemd_cgroup));
         fields.push(format!("\"bundle\": {}", json::quote(&self.bundle)));
         fields.push(format!("\"created\": {}", json::quote(&self.created)));
         if let Some(owner) = &self.owner {
@@ -67,10 +67,7 @@ impl Status {
         }
         fields.push(format!("\"detached\": {}", self.detached));
         if let Some(ext) = &self.external_descriptors {
-            fields.push(format!(
-                "\"external_descriptors\": {}",
-                json::quote(ext)
-            ));
+            fields.push(format!("\"external_descriptors\": {}", json::quote(ext)));
         }
         let body = fields
             .iter()
@@ -140,14 +137,18 @@ fn required_int(value: &JsonValue, key: &str, source: &str) -> Result<i64> {
 fn required_str(value: &JsonValue, key: &str, source: &str) -> Result<String> {
     match value.get(key) {
         None => Err(CrageError::new(0, format!("`{key}` missing in `{source}`"))),
-        Some(v) => v.as_str().map(str::to_owned).ok_or_else(|| {
-            CrageError::new(0, format!("`{key}` is not a string in `{source}`"))
-        }),
+        Some(v) => v
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| CrageError::new(0, format!("`{key}` is not a string in `{source}`"))),
     }
 }
 
 fn optional_str(value: &JsonValue, key: &str) -> Option<String> {
-    value.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+    value
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
 }
 
 /// Select the run directory: `--root`, else `$XDG_RUNTIME_DIR/crage`, else
@@ -190,10 +191,7 @@ pub fn validate_id(id: &str) -> Result<()> {
         return Err(CrageError::new(0, "empty container ID"));
     }
     if id.starts_with('.') {
-        return Err(CrageError::new(
-            0,
-            format!("invalid container ID `{id}`"),
-        ));
+        return Err(CrageError::new(0, format!("invalid container ID `{id}`")));
     }
     for c in id.chars() {
         if !(c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-')) {
@@ -236,17 +234,13 @@ pub fn write_status(run_dir: &Path, id: &str, status: &Status) -> Result<()> {
         .truncate(true)
         .mode(0o700)
         .open(&tmp)
-        .map_err(|e| {
-            CrageError::new(e.raw_os_error().unwrap_or(0), "cannot open status file")
-        })?;
-    file.write_all(data.as_bytes()).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "cannot write status file")
-    })?;
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot open status file"))?;
+    file.write_all(data.as_bytes())
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot write status file"))?;
     drop(file);
 
-    std::fs::rename(&tmp, &final_path).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "cannot rename status file")
-    })
+    std::fs::rename(&tmp, &final_path)
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot rename status file"))
 }
 
 /// Read `<run>/<id>/status`. A missing status with a missing state directory is
@@ -322,9 +316,8 @@ pub fn write_exec_fifo(run_dir: &Path, id: &str) -> Result<()> {
             format!("unlink `{}`", path.display()),
         )
     })?;
-    file.write_all(&[0]).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "write to exec.fifo")
-    })
+    file.write_all(&[0])
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "write to exec.fifo"))
 }
 
 /// Whether `<run>/<id>/exec.fifo` exists (`libcrun_status_has_read_exec_fifo`).
@@ -355,10 +348,60 @@ pub fn write_pid_file(path: &Path, pid: i32) -> Result<()> {
     })
 }
 
+/// Write `pid` atomically (temporary file + `rename`, mode 0700).
+///
+/// `exec --pid-file` is read by containerd-shim-runc-v2, which must never
+/// observe an empty or partial pid file: the target is published only by the
+/// final `rename`, and the temporary file is removed on any failure.
+pub fn write_pid_file_atomic(path: &Path, pid: i32) -> Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let Some(name) = path.file_name() else {
+        return Err(CrageError::new(
+            0,
+            format!("invalid pid file path `{}`", path.display()),
+        ));
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    let tmp = parent.join(tmp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&tmp)
+        .map_err(|e| {
+            CrageError::new(
+                e.raw_os_error().unwrap_or(0),
+                format!("cannot open pid file `{}`", tmp.display()),
+            )
+        })?;
+    let result = file
+        .write_all(pid.to_string().as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CrageError::new(
+            e.raw_os_error().unwrap_or(0),
+            format!("cannot write pid file `{}`", tmp.display()),
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CrageError::new(
+            e.raw_os_error().unwrap_or(0),
+            format!("cannot publish pid file `{}`", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 fn to_cstring(path: &Path) -> Result<CString> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        CrageError::new(0, format!("path contains NUL: `{}`", path.display()))
-    })
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| CrageError::new(0, format!("path contains NUL: `{}`", path.display())))
 }
 
 #[cfg(test)]
@@ -443,12 +486,16 @@ mod tests {
     fn missing_required_key_errors_with_name() {
         let json = r#"{"pid": 1, "cgroup-path": "", "bundle": "/b", "created": "t"}"#;
         let err = Status::from_json(json, "status").unwrap_err();
-        assert!(err.to_string().contains("`rootfs` missing in `status`"), "{err}");
+        assert!(
+            err.to_string().contains("`rootfs` missing in `status`"),
+            "{err}"
+        );
     }
 
     #[test]
     fn wrong_type_required_key_errors() {
-        let json = r#"{"pid": "x", "cgroup-path": "", "rootfs": "/r", "bundle": "/b", "created": "t"}"#;
+        let json =
+            r#"{"pid": "x", "cgroup-path": "", "rootfs": "/r", "bundle": "/b", "created": "t"}"#;
         let err = Status::from_json(json, "status").unwrap_err();
         assert!(
             err.to_string().contains("`pid` is not a numeric value"),
@@ -506,7 +553,10 @@ mod tests {
             run_dir(None, Some(OsStr::new("/xdg"))),
             PathBuf::from("/xdg/crage")
         );
-        assert_eq!(run_dir(None, Some(OsStr::new(""))), PathBuf::from("/run/crage"));
+        assert_eq!(
+            run_dir(None, Some(OsStr::new(""))),
+            PathBuf::from("/run/crage")
+        );
         assert_eq!(run_dir(None, None), PathBuf::from("/run/crage"));
     }
 
@@ -551,6 +601,33 @@ mod tests {
         let path = tmp.path().join("demo.pid");
         write_pid_file(&path, 31337).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "31337");
+    }
+
+    #[test]
+    fn write_pid_file_atomic_publishes_complete_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new();
+        let path = tmp.path().join("exec.pid");
+        write_pid_file_atomic(&path, 4242).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "pid file mode");
+        assert!(
+            !tmp.path().join(".exec.pid").exists(),
+            "temporary pid file left behind"
+        );
+
+        // A later exec must atomically replace the previous pid.
+        write_pid_file_atomic(&path, 7).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "7");
+
+        // Failure before publication must create neither the target nor a
+        // temporary file.
+        let missing = tmp.path().join("missing/exec.pid");
+        let err = write_pid_file_atomic(&missing, 1).unwrap_err();
+        assert!(err.to_string().contains("pid file"), "{err}");
+        assert!(!missing.exists());
     }
 
     #[test]

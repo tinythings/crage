@@ -100,12 +100,7 @@ fn proc_state(pid: i32) -> String {
     // field resume at index 0 in the remainder after the last ')'.
     let starttime = stat
         .rsplit_once(')')
-        .map(|(_, rest)| {
-            rest.split_whitespace()
-                .nth(19)
-                .unwrap_or("?")
-                .to_string()
-        })
+        .map(|(_, rest)| rest.split_whitespace().nth(19).unwrap_or("?").to_string())
         .unwrap_or_else(|| "?".to_string());
     format!(
         "name={} ppid={} nspid={} capeff={} starttime={} setgroups={:?} gid_map={:?} uid_map={:?}",
@@ -184,7 +179,10 @@ fn write_id_map(
             }
             let single = format!("{container_id} {host_id} 1\n");
             std::fs::write(&path, single).map_err(|e| {
-                CrageError::new(e.raw_os_error().unwrap_or(0), format!("write_id_map `{map_name}`"))
+                CrageError::new(
+                    e.raw_os_error().unwrap_or(0),
+                    format!("write_id_map `{map_name}`"),
+                )
             })
         }
         Err(e) => Err(CrageError::new(
@@ -385,7 +383,11 @@ mod tests {
         assert!(is_single(&[mapping(0, 1000, 1)], 1000, 0));
         assert!(!is_single(&[mapping(0, 1000, 2)], 1000, 0));
         assert!(!is_single(&[mapping(0, 999, 1)], 1000, 0));
-        assert!(!is_single(&[mapping(0, 1000, 1), mapping(1, 2, 1)], 1000, 0));
+        assert!(!is_single(
+            &[mapping(0, 1000, 1), mapping(1, 2, 1)],
+            1000,
+            0
+        ));
     }
 
     #[test]

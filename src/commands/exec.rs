@@ -30,8 +30,13 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-    } else if scanned.has("process") {
-        return Err(CrageError::new(0, "exec --process is not implemented yet"));
+    } else if let Some(path) = scanned.value("process") {
+        // containerd-shim-runc-v2 invokes `exec --process <process.json> <id>`;
+        // the standalone OCI process document supplies args/env/cwd and the
+        // security fields applied by `container::exec`. Load failures and
+        // unsupported settings are exec runtime errors (exit 255).
+        process = crate::config::load_exec_process(std::path::Path::new(path))
+            .map_err(CrageError::as_exec)?;
     } else {
         return Err(CrageError::usage("`exec` requires a command"));
     }
@@ -40,7 +45,14 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
         process.env = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     }
 
-    let ctx = lifecycle::simple_context(global, id);
+    let mut ctx = lifecycle::simple_context(global, id);
+    ctx.detach = scanned.has("detach");
+    // `--pid-file` is the OCI exec pid contract used by
+    // containerd-shim-runc-v2: the host-visible pid of the exec payload is
+    // published only after the `execve` success gate (`lifecycle.md` §7.8).
+    ctx.pid_file = scanned
+        .value("pid-file")
+        .map(std::path::PathBuf::from);
     let result = match config.as_ref() {
         Some(config) => container::exec(&ctx, config, &process),
         // No persisted config (corrupt/missing): exec cannot know which

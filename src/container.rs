@@ -59,8 +59,8 @@ impl InitSpec {
         }
         let exec = CString::new(args[0].as_bytes())
             .map_err(|_| CrageError::new(0, "argv[0] contains NUL"))?;
-        let cwd = CString::new(cwd.as_bytes())
-            .map_err(|_| CrageError::new(0, "cwd contains NUL"))?;
+        let cwd =
+            CString::new(cwd.as_bytes()).map_err(|_| CrageError::new(0, "cwd contains NUL"))?;
         let exec_fifo = CString::new(exec_fifo.as_os_str().as_encoded_bytes())
             .map_err(|_| CrageError::new(0, "exec.fifo path contains NUL"))?;
         let bundle = CString::new(bundle.as_os_str().as_encoded_bytes())
@@ -144,7 +144,8 @@ impl InitSpec {
         // `startContainer` hooks run in-container after the fifo release, before
         // exec (`hooks.md` §7.1).
         if !self.start_container_hooks.is_empty() {
-            if crate::hooks::run_child_all(&self.start_container_hooks, state, &self.bundle).is_err()
+            if crate::hooks::run_child_all(&self.start_container_hooks, state, &self.bundle)
+                .is_err()
             {
                 // SAFETY: in-container hook failure aborts the init.
                 unsafe { sys::_exit(1) }
@@ -218,17 +219,19 @@ pub fn build_setup(
         .linux
         .as_ref()
         .and_then(|l| l.rootfs_propagation.as_deref());
-    let rootfs_setup = rootfs::RootfsSetup::new(rootfs_path, config.root.as_ref().map(|r| r.readonly).unwrap_or(false), propagation, no_pivot)?;
+    let rootfs_setup = rootfs::RootfsSetup::new(
+        rootfs_path,
+        config.root.as_ref().map(|r| r.readonly).unwrap_or(false),
+        propagation,
+        no_pivot,
+    )?;
 
     let (masked, readonly) = match &config.linux {
         Some(l) => (l.masked_paths.clone(), l.readonly_paths.clone()),
         None => (Vec::new(), Vec::new()),
     };
-    let mount_table = mounts::MountTable::new(
-        config.mounts.as_deref().unwrap_or(&[]),
-        &masked,
-        &readonly,
-    )?;
+    let mount_table =
+        mounts::MountTable::new(config.mounts.as_deref().unwrap_or(&[]), &masked, &readonly)?;
 
     let caps = credentials::parse_capabilities(&process.capabilities)?;
     let credentials = credentials::CredentialSetup {
@@ -247,12 +250,15 @@ pub fn build_setup(
         container_uid: process.user.uid,
         container_gid: process.user.gid,
         additional_gids: process.user.additional_gids.clone(),
-        keep_original_groups: config.annotation("run.oci.keep_original_groups").map(str::to_owned),
+        keep_original_groups: config
+            .annotation("run.oci.keep_original_groups")
+            .map(str::to_owned),
         skip_idmap_helpers: false,
     };
 
     let create_container_hooks = crate::hooks::build_all(&config.hooks.create_container)?;
-    let start_container_hooks = crate::hooks::build_all(&config.hooks.start_container)?;    let init = InitSpec::new(
+    let start_container_hooks = crate::hooks::build_all(&config.hooks.start_container)?;
+    let init = InitSpec::new(
         &process.args,
         &process.env,
         &process.cwd,
@@ -344,17 +350,17 @@ fn prepare_cgroup(
         .linux
         .as_ref()
         .and_then(|l| l.cgroups_path.as_deref());
-    let cgroup = match cgroups::mode().and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode))
-    {
-        Ok(cgroup) => cgroup,
-        Err(e) => {
-            if cgroups::Cgroup::can_ignore_errors(cgroups_path) {
-                log::warning(format_args!("cgroup setup skipped: {e}"));
-                return Ok((None, None));
+    let cgroup =
+        match cgroups::mode().and_then(|mode| cgroups::Cgroup::create(cgroups_path, id, mode)) {
+            Ok(cgroup) => cgroup,
+            Err(e) => {
+                if cgroups::Cgroup::can_ignore_errors(cgroups_path) {
+                    log::warning(format_args!("cgroup setup skipped: {e}"));
+                    return Ok((None, None));
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-    };
+        };
     let dirfd = match cgroup.open_dirfd() {
         Ok(fd) => Some(fd),
         Err(e) => {
@@ -476,7 +482,13 @@ fn host_prestart_sync(
 }
 
 /// Build the state JSON for a host hook at `status`.
-fn host_hook_state(ctx: &Context, config: &Config, pid: i32, rootfs: &Path, status: &str) -> String {
+fn host_hook_state(
+    ctx: &Context,
+    config: &Config,
+    pid: i32,
+    rootfs: &Path,
+    status: &str,
+) -> String {
     crate::hooks::state_json(
         &ctx.id,
         pid,
@@ -538,9 +550,8 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
             format!("cannot read `{}`", ctx.config_path.display()),
         )
     })?;
-    std::fs::write(dir.join(status::CONFIG_FILE), raw).map_err(|e| {
-        CrageError::new(e.raw_os_error().unwrap_or(0), "cannot copy config file")
-    })?;
+    std::fs::write(dir.join(status::CONFIG_FILE), raw)
+        .map_err(|e| CrageError::new(e.raw_os_error().unwrap_or(0), "cannot copy config file"))?;
 
     // Create the exec fifo before the init can open it.
     let fifo = status::exec_fifo_path(&run_dir, &ctx.id);
@@ -613,7 +624,13 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         armed: true,
     };
 
-    let spawned = match spawn_init_with(&plan, Some(&setup), cgroup_fd, CloneStrategy::Auto, dummy_entry) {
+    let spawned = match spawn_init_with(
+        &plan,
+        Some(&setup),
+        cgroup_fd,
+        CloneStrategy::Auto,
+        dummy_entry,
+    ) {
         Ok(spawned) => spawned,
         Err(e) => {
             if let Some(fd) = cgroup_fd {
@@ -686,9 +703,9 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         // Carry the host terminal's initial window size into the container.
         crate::terminal::copy_winsize(0, m);
         if let Some(path) = &ctx.console_socket {
-            let path = path.to_str().ok_or_else(|| {
-                CrageError::new(0, "console socket path is not valid UTF-8")
-            })?;
+            let path = path
+                .to_str()
+                .ok_or_else(|| CrageError::new(0, "console socket path is not valid UTF-8"))?;
             let sock = crate::terminal::connect_console_socket(path)?;
             let result = crate::terminal::send_master(sock, m);
             // SAFETY: close the console socket and our master copy.
@@ -705,7 +722,9 @@ fn create_inner(ctx: &Context, config: &Config) -> Result<(i32, Option<i32>)> {
         }
     }
 
-    let start_time = liveness::read_pid_stat(pid).map(|s| s.start_time).unwrap_or(0);
+    let start_time = liveness::read_pid_stat(pid)
+        .map(|s| s.start_time)
+        .unwrap_or(0);
     let st = Status {
         pid,
         process_start_time: start_time,
@@ -746,13 +765,7 @@ pub fn start(ctx: &Context) -> Result<()> {
     // `poststart` (host, status `running`).
     if let Ok(config) = Config::load_file(&run_dir.join(&ctx.id).join(status::CONFIG_FILE)) {
         if !config.hooks.poststart.is_empty() {
-            let state = host_hook_state(
-                ctx,
-                &config,
-                st.pid,
-                Path::new(&st.rootfs),
-                "running",
-            );
+            let state = host_hook_state(ctx, &config, st.pid, Path::new(&st.rootfs), "running");
             let out = FdGuard(crate::hooks::open_output(
                 config.annotation("run.oci.hooks.stdout"),
             )?);
@@ -940,7 +953,11 @@ fn ns_flag(name: &str) -> i32 {
 /// `setns(CLONE_NEWUSER)` the process cannot re-acquire `CAP_SYS_ADMIN` in the
 /// ancestor user namespace — the kernel returns `EPERM`. This is what made
 /// rootless `exec` fail against the benchmark bundle.
-pub fn exec(ctx: &Context, config: &crate::config::Config, process: &crate::config::Process) -> Result<i32> {
+pub fn exec(
+    ctx: &Context,
+    config: &crate::config::Config,
+    process: &crate::config::Process,
+) -> Result<i32> {
     let run_dir = ctx.run_dir();
     let st = status::read_status(&run_dir, &ctx.id)?;
     if !liveness::is_container_running(st.pid, st.process_start_time)? {
@@ -974,7 +991,11 @@ pub fn exec(ctx: &Context, config: &crate::config::Config, process: &crate::conf
             } else {
                 // The kernel names the mount namespace `mnt` (`/proc/<pid>/ns/mnt`),
                 // while the OCI type is `mount`.
-                let ns_name = if entry.typ == "mount" { "mnt" } else { &entry.typ };
+                let ns_name = if entry.typ == "mount" {
+                    "mnt"
+                } else {
+                    &entry.typ
+                };
                 std::borrow::Cow::Owned(format!("/proc/{}/ns/{}", st.pid, ns_name))
             };
             let Ok(path_c) = CString::new(path.as_bytes()) else {
@@ -1011,29 +1032,94 @@ pub fn exec(ctx: &Context, config: &crate::config::Config, process: &crate::conf
     .unwrap_or_default();
     let exec = args[0].clone();
 
-    // Error pipe: the child reports the failing `setns` (errno) so the CLI can
-    // print a diagnostic instead of a silent 255.
-    let pipe_fds = set_cloexec_pipe()?;
-    let (err_read, err_write) = (pipe_fds[0], pipe_fds[1]);
+    // Exec process security fields (`lifecycle.md` §7.8): the same credential
+    // model as the container init (T010) is applied in the grandchild. These
+    // fields were previously accepted but silently ignored for `exec`.
+    let caps = credentials::parse_capabilities(&process.capabilities)?;
+    let credential_setup = credentials::CredentialSetup {
+        caps,
+        uid: process.user.uid,
+        gid: process.user.gid,
+        no_new_privs: process.no_new_privileges,
+        keyring: None,
+        no_new_keyring: false,
+    };
+    let group_setup = userns::UsernsSetup {
+        uid_mappings: Vec::new(),
+        gid_mappings: Vec::new(),
+        container_uid: process.user.uid,
+        container_gid: process.user.gid,
+        additional_gids: process.user.additional_gids.clone(),
+        keep_original_groups: config
+            .annotation("run.oci.keep_original_groups")
+            .map(str::to_owned),
+        skip_idmap_helpers: false,
+    };
+
+    // Error pipe: the child reports setup/`execve` failures (errno + stage) so
+    // the CLI can print a diagnostic instead of a silent 255. It also carries
+    // the `execve` success gate: the write end is `FD_CLOEXEC`, so EOF with no
+    // record means the payload `execve` succeeded.
+    let (err_read, err_write) = {
+        let fds = set_cloexec_pipe()?;
+        (fds[0], fds[1])
+    };
+    // Readiness pipe: the grandchild signals successful pre-exec setup (chdir,
+    // groups, credentials). It is NOT an `execve` guarantee. A grandchild that
+    // dies early closes the write end, so the intermediate's blocking read
+    // gets EOF instead of hanging.
+    let (ready_read, ready_write) = {
+        let fds = set_cloexec_pipe()?;
+        (fds[0], fds[1])
+    };
+    // Pid pipe: the intermediate forwards the payload's host-visible pid (the
+    // fork return value in the caller's pid namespace). EOF means setup never
+    // completed, so no pid may be published.
+    let (pid_read, pid_write) = {
+        let fds = set_cloexec_pipe()?;
+        (fds[0], fds[1])
+    };
+
+    // Foreground exec supervises/reaps the payload. Detached exec must leave
+    // the payload to the calling shim's child subreaper so its wait monitor can
+    // observe the host-visible PID published below.
+    if !ctx.detach {
+        crate::signals::set_subreaper();
+    }
 
     // SAFETY: single-threaded caller.
     let pid = unsafe { sys::fork() };
     if pid < 0 {
         unsafe {
-            sys::close(err_read);
-            sys::close(err_write);
+            for fd in [
+                err_read,
+                err_write,
+                ready_read,
+                ready_write,
+                pid_read,
+                pid_write,
+            ] {
+                sys::close(fd);
+            }
         }
         return Err(CrageError::new(sys::errno(), "fork"));
     }
     if pid == 0 {
-        unsafe { sys::close(err_read) };
+        unsafe {
+            sys::close(err_read);
+            sys::close(pid_read);
+        }
         // Child: drop inherited host descriptors before entering the container
         // namespaces, keeping only the namespace descriptors used by the
-        // `setns` calls below (they are `O_CLOEXEC` and are released at the
-        // payload `execve`). This prevents host descriptors from leaking into
-        // an `exec`-ed process.
-        let mut keep = [0i32; 16];
+        // `setns` calls below plus the pipe ends needed by the intermediate and
+        // grandchild (readiness, pid, error). All are `O_CLOEXEC` and are
+        // released at `execve` or on exit.
+        let mut keep = [0i32; 24];
         let mut n = 0usize;
+        for fd in [err_write, ready_read, ready_write, pid_write] {
+            keep[n] = fd;
+            n += 1;
+        }
         for (_, _, file) in &ns {
             if n < keep.len() {
                 keep[n] = file.as_raw_fd();
@@ -1062,50 +1148,176 @@ pub fn exec(ctx: &Context, config: &crate::config::Config, process: &crate::conf
             unsafe { sys::_exit(255) }
         }
         if inner != 0 {
-            // Intermediate: wait for the exec'd process, propagate its code.
-            let mut s = 0i32;
-            // SAFETY: waiting on our own child.
+            // Intermediate: wait for pre-exec readiness, then forward the
+            // payload's host-visible pid. Closing `err_write` here is what lets
+            // the parent interpret EOF as the `execve` gate; a grandchild that
+            // dies before signaling closes the readiness pipe instead.
             unsafe {
-                sys::waitpid(inner, &mut s, 0);
+                sys::close(ready_write);
             }
-            let code = crate::signals::exit_code(s);
-            // SAFETY: exit the intermediate with the payload's code.
-            unsafe { sys::_exit(code) }
+            let mut byte = [0u8; 1];
+            let ready = read_blocking(ready_read, &mut byte) == Some(1);
+            unsafe {
+                sys::close(ready_read);
+            }
+            if ready {
+                let _ = write_all(pid_write, &inner.to_le_bytes());
+            }
+            unsafe {
+                sys::close(pid_write);
+                sys::close(err_write);
+            }
+            // SAFETY: the runtime parent is a subreaper and directly waits for
+            // `inner` after this namespace-joining helper exits.
+            unsafe { sys::_exit(0) }
         }
-        // Grandchild: run the command.
-        // SAFETY: valid COW strings; exec replaces the image.
+        // Grandchild: apply the exec process's security context, signal
+        // pre-exec readiness, then run the command. Every failure is reported
+        // on the error pipe; the readiness byte is not an `execve` guarantee.
         unsafe {
-            sys::chdir(cwd.as_ptr());
+            sys::close(ready_read);
+            sys::close(pid_write);
+        }
+        if unsafe { sys::chdir(cwd.as_ptr()) } < 0 {
+            let _ = report_exec_failure(err_write, sys::errno(), b"chdir", 0);
+            unsafe { sys::_exit(255) }
+        }
+        if let Err(e) = userns::apply_groups(&group_setup) {
+            let _ = report_exec_failure(err_write, e.errno, e.msg.as_bytes(), 0);
+            unsafe { sys::_exit(255) }
+        }
+        if let Err(e) = credentials::apply(&credential_setup) {
+            let _ = report_exec_failure(err_write, e.errno, e.msg.as_bytes(), 0);
+            unsafe { sys::_exit(255) }
+        }
+        if write_all(ready_write, &[0]) != 1 {
+            let _ = report_exec_failure(err_write, sys::errno(), b"ready", 0);
+            unsafe { sys::_exit(255) }
+        }
+        unsafe {
+            sys::close(ready_write);
+        }
+        // SAFETY: valid COW strings; on success `execve` replaces the image and
+        // closes the CLOEXEC error pipe, which is the parent's success gate.
+        unsafe {
             sys::execve(exec.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            let errno = sys::errno();
+            let _ = report_exec_failure(err_write, errno, b"execve", 0);
             sys::_exit(127)
         }
     }
-    // Parent: keep the read end, drop the write end so `read` sees EOF when the
-    // child exits without reporting.
-    unsafe { sys::close(err_write) };
+    // Parent: drop the child-only ends so the reads below see EOF at the right
+    // moments (`err_write` closes on `execve` via `FD_CLOEXEC`).
+    unsafe {
+        for fd in [err_write, ready_read, ready_write, pid_write] {
+            sys::close(fd);
+        }
+    }
 
-    let mut status = 0i32;
+    // The parent must not block on the payload's lifetime before publishing the
+    // pid file, so read both signals first: the pid message (setup completed)
+    // and the failure record / EOF (the execve gate).
+    let payload = read_pid_message(pid_read);
+    unsafe { sys::close(pid_read) };
+    let failure = read_exec_failure_blocking(err_read);
+    unsafe { sys::close(err_read) };
+
+    // Publish only after the execve gate: a pid message plus no failure record
+    // (EOF from the CLOEXEC write end) is confirmed successful execution.
+    // Setup and `execve` failures never produce a pid file.
+    let publish_error = match (&failure, payload) {
+        (None, Some(payload_pid)) => match &ctx.pid_file {
+            Some(path) => match status::write_pid_file_atomic(path, payload_pid) {
+                Ok(()) => None,
+                Err(e) => {
+                    // Abort the just-started payload: a runtime must not leave
+                    // an unmanaged process when its pid file cannot be
+                    // published.
+                    unsafe {
+                        sys::kill(payload_pid, sys::SIGKILL);
+                    }
+                    Some(e)
+                }
+            },
+            None => None,
+        },
+        _ => None,
+    };
+
+    // Reap the namespace-joining intermediate first. Its exit reparents the
+    // payload to this subreaper, making the runtime the direct supervisor.
+    let mut intermediate_status = 0i32;
     loop {
         // SAFETY: waiting on our own child (the intermediate).
-        let r = unsafe { sys::waitpid(pid, &mut status, 0) };
+        let r = unsafe { sys::waitpid(pid, &mut intermediate_status, 0) };
         if r == pid {
             break;
         }
         if r < 0 && sys::errno() == sys::EINTR {
             continue;
         }
-        unsafe { sys::close(err_read) };
         return Err(CrageError::new(sys::errno(), "waitpid"));
     }
-    let errno = read_exec_failure(err_read);
-    unsafe { sys::close(err_read) };
-    if let Some((errno, what)) = errno {
+
+    // Reap the payload (or the setup-failing grandchild) after reparenting.
+    // This is also the point at which the exec session's stdio writers are
+    // definitively gone.
+    let mut payload_status = 0i32;
+    let waited_payload = if ctx.detach {
+        None
+    } else if let Some(payload_pid) = payload {
+        loop {
+            // SAFETY: `payload_pid` was reparented to this subreaper.
+            let r = unsafe { sys::waitpid(payload_pid, &mut payload_status, 0) };
+            if r == payload_pid {
+                break Some(true);
+            }
+            if r < 0 && sys::errno() == sys::EINTR {
+                continue;
+            }
+            break Some(false);
+        }
+    } else {
+        loop {
+            // SAFETY: setup failure closes the error pipe only as the
+            // reparented grandchild exits.
+            let r = unsafe { sys::waitpid(-1, &mut payload_status, 0) };
+            if r > 0 {
+                break Some(true);
+            }
+            if r < 0 && sys::errno() == sys::EINTR {
+                continue;
+            }
+            break Some(false);
+        }
+    };
+
+    if let Some((errno, what, ns_flag)) = failure {
+        let stage = if ns_flag != 0 { "join" } else { "setup" };
         return Err(CrageError::new(
             errno,
-            format!("exec: join `{what}` failed"),
+            format!("exec: {stage} `{what}` failed"),
         ));
     }
-    Ok(sys::wexitstatus(status))
+    if let Some(e) = publish_error {
+        return Err(e);
+    }
+    if payload.is_none() {
+        return Err(CrageError::new(
+            0,
+            "exec child exited before completing setup",
+        ));
+    }
+    if ctx.detach {
+        // The PID file is published only after the execve success gate, and the
+        // intermediate has been reaped. The payload is now adopted by the
+        // external child subreaper; do not consume its exit notification.
+        return Ok(0);
+    }
+    if waited_payload != Some(true) {
+        return Err(CrageError::new(sys::errno(), "waitpid payload"));
+    }
+    Ok(crate::signals::exit_code(payload_status))
 }
 
 /// Map an OCI namespace `type` to its `CLONE_*` flag; 0 when unknown.
@@ -1123,8 +1335,9 @@ fn ns_flag_config(typ: &str) -> i32 {
     }
 }
 
-/// Create a pipe with `FD_CLOEXEC` on both ends and `O_NONBLOCK` on the read
-/// end (the parent drains it after the child exits; it must never block).
+/// Create a pipe with `FD_CLOEXEC` on both ends. Reads block; every read in
+/// the exec path terminates because all write-end holders close the fd, exec
+/// (`FD_CLOEXEC`), or die.
 fn set_cloexec_pipe() -> Result<[i32; 2]> {
     let mut fds = [0i32; 2];
     // SAFETY: valid out pointer.
@@ -1140,18 +1353,12 @@ fn set_cloexec_pipe() -> Result<[i32; 2]> {
             break;
         }
     }
-    if fail_errno == 0 {
-        // SAFETY: `fcntl(F_SETFL)` on the read end of a pipe we own.
-        if unsafe { sys::fcntl(fds[0], sys::F_SETFL, sys::O_NONBLOCK) } < 0 {
-            fail_errno = sys::errno();
-        }
-    }
     if fail_errno != 0 {
         unsafe {
             sys::close(fds[0]);
             sys::close(fds[1]);
         }
-        return Err(CrageError::new(fail_errno, "fcntl on exec error pipe"));
+        return Err(CrageError::new(fail_errno, "fcntl on exec pipe"));
     }
     Ok(fds)
 }
@@ -1196,29 +1403,50 @@ fn write_all(fd: i32, buf: &[u8]) -> isize {
     off as isize
 }
 
-/// Parent side: read the failure record, if any. Non-blocking; returns after
-/// the first `EAGAIN` or `EOF`.
-fn read_exec_failure(fd: i32) -> Option<(i32, String)> {
-    let mut buf = [0u8; 300];
-    let mut len = 0usize;
+/// Blocking raw read into `buf`; loops on `EINTR`. Returns `Some(0)` on EOF
+/// (all write ends closed) and `None` on any other error.
+fn read_blocking(fd: i32, buf: &mut [u8]) -> Option<usize> {
     loop {
+        // SAFETY: `buf` is a valid writable buffer.
         let n = unsafe {
             sys::read(
                 fd,
-                buf[len..].as_mut_ptr() as *mut core::ffi::c_void,
-                buf.len() - len,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len(),
             )
         };
-        if n < 0 {
-            if sys::errno() == sys::EINTR {
-                continue;
-            }
-            break;
+        if n >= 0 {
+            return Some(n as usize);
         }
-        if n == 0 {
-            break;
+        if sys::errno() == sys::EINTR {
+            continue;
         }
-        len += n as usize;
+        return None;
+    }
+}
+
+/// Parent side: block until the intermediate forwards the payload pid or the
+/// pid pipe closes (`None`: setup never completed).
+fn read_pid_message(fd: i32) -> Option<i32> {
+    let mut buf = [0u8; 4];
+    let mut off = 0usize;
+    while off < buf.len() {
+        match read_blocking(fd, &mut buf[off..]) {
+            Some(0) | None => return None,
+            Some(n) => off += n,
+        }
+    }
+    Some(i32::from_le_bytes(buf))
+}
+
+/// Parent side: block until a complete failure record arrives or the error
+/// pipe reaches EOF. EOF with no record is the `execve` success gate: the
+/// grandchild's `FD_CLOEXEC` write end closed when the payload image replaced
+/// it. The last record field is the namespace flag (`0` for setup stages).
+fn read_exec_failure_blocking(fd: i32) -> Option<(i32, String, i32)> {
+    let mut buf = [0u8; 300];
+    let mut len = 0usize;
+    loop {
         if len >= 8 {
             let text_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
             if len >= 8 + text_len + 4 {
@@ -1227,6 +1455,10 @@ fn read_exec_failure(fd: i32) -> Option<(i32, String)> {
         }
         if len >= buf.len() {
             break;
+        }
+        match read_blocking(fd, &mut buf[len..]) {
+            Some(0) | None => break,
+            Some(n) => len += n,
         }
     }
     if len < 12 {
@@ -1238,7 +1470,13 @@ fn read_exec_failure(fd: i32) -> Option<(i32, String)> {
         return None;
     }
     let text = String::from_utf8_lossy(&buf[8..8 + text_len]).into_owned();
-    Some((errno, text))
+    let flag = i32::from_le_bytes([
+        buf[8 + text_len],
+        buf[8 + text_len + 1],
+        buf[8 + text_len + 2],
+        buf[8 + text_len + 3],
+    ]);
+    Some((errno, text, flag))
 }
 
 /// `delete`: remove the state directory, killing a running init unless stopped.
@@ -1357,4 +1595,3 @@ pub fn os_to_string(value: &OsStr) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| CrageError::new(0, "value is not valid UTF-8"))
 }
-

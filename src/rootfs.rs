@@ -97,7 +97,10 @@ impl RootfsSetup {
             )
         })?;
         let rootfs = CString::new(resolved.as_os_str().as_bytes()).map_err(|_| {
-            CrageError::new(0, format!("rootfs path contains NUL: `{}`", resolved.display()))
+            CrageError::new(
+                0,
+                format!("rootfs path contains NUL: `{}`", resolved.display()),
+            )
         })?;
         let propagation = propagation
             .and_then(parse_propagation)
@@ -201,21 +204,35 @@ pub fn finalize_pivot(setup: &RootfsSetup) -> ChildResult<()> {
         do_pivot(setup)?;
     }
 
-    if setup.readonly
-        && unsafe {
-            sys::mount(
-                std::ptr::null(),
-                cstr(ROOT),
-                std::ptr::null(),
-                MS_REMOUNT | MS_BIND | MS_RDONLY,
-                std::ptr::null(),
-            )
-        } < 0
-    {
-        return Err(ChildError {
-            errno: sys::errno(),
-            msg: "remount rootfs readonly",
-        });
+    if setup.readonly {
+        // Non-recursive read-only attribute change (a writable submount under
+        // the rootfs must stay writable). `ENOSYS` (pre-5.12) falls back to
+        // the classic remount.
+        let applied = match crate::mounts::set_mount_attrs(cstr(ROOT), 0, sys::MOUNT_ATTR_RDONLY) {
+            Ok(applied) => applied,
+            Err(errno) => {
+                return Err(ChildError {
+                    errno,
+                    msg: "remount rootfs readonly",
+                });
+            }
+        };
+        if !applied
+            && unsafe {
+                sys::mount(
+                    std::ptr::null(),
+                    cstr(ROOT),
+                    std::ptr::null(),
+                    MS_REMOUNT | MS_BIND | MS_RDONLY,
+                    std::ptr::null(),
+                )
+            } < 0
+        {
+            return Err(ChildError {
+                errno: sys::errno(),
+                msg: "remount rootfs readonly",
+            });
+        }
     }
 
     if unsafe { sys::chdir(cstr(ROOT)) } < 0 {
@@ -236,13 +253,7 @@ fn do_pivot(setup: &RootfsSetup) -> ChildResult<()> {
             msg: "open `/`",
         });
     }
-    let new_root = unsafe {
-        sys::open(
-            setup.rootfs.as_ptr(),
-            O_DIRECTORY | O_PATH | O_CLOEXEC,
-            0,
-        )
-    };
+    let new_root = unsafe { sys::open(setup.rootfs.as_ptr(), O_DIRECTORY | O_PATH | O_CLOEXEC, 0) };
     if new_root < 0 {
         unsafe { sys::close(old_root) };
         return Err(ChildError {
@@ -251,8 +262,7 @@ fn do_pivot(setup: &RootfsSetup) -> ChildResult<()> {
         });
     }
 
-    if unsafe { sys::fchdir(new_root) } < 0
-        || unsafe { sys::pivot_root(cstr(DOT), cstr(DOT)) } < 0
+    if unsafe { sys::fchdir(new_root) } < 0 || unsafe { sys::pivot_root(cstr(DOT), cstr(DOT)) } < 0
     {
         let errno = sys::errno();
         unsafe {

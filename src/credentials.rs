@@ -310,7 +310,13 @@ pub fn apply(setup: &CredentialSetup) -> ChildResult<()> {
         if setup.caps.ambient & (1u64 << cap) == 0 {
             continue;
         }
-        if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE as usize, cap as usize, 0, 0) < 0
+        if prctl(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE as usize,
+            cap as usize,
+            0,
+            0,
+        ) < 0
             && sys::errno() != EINVAL
             && sys::errno() != EPERM
         {
@@ -373,7 +379,8 @@ mod tests {
         c.bounding = vec!["CAP_NOT_REAL".to_owned()];
         let err = parse_capabilities(&c).unwrap_err();
         assert!(
-            err.to_string().contains("unknown capability `CAP_NOT_REAL`"),
+            err.to_string()
+                .contains("unknown capability `CAP_NOT_REAL`"),
             "{err}"
         );
     }

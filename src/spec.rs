@@ -42,11 +42,7 @@ pub fn detect_cgroup_mode() -> Result<CgroupMode> {
 
 /// Produce the default config JSON. `root` mirrors crun's `!rootless`.
 pub fn default_config(root: bool, mode: CgroupMode) -> String {
-    let pts = if root {
-        ",\n\t\t\t\t\"gid=5\"\n"
-    } else {
-        "\n"
-    };
+    let pts = if root { ",\n\t\t\t\t\"gid=5\"\n" } else { "\n" };
     let user_ns = if root {
         ""
     } else {
@@ -269,8 +265,7 @@ mod tests {
 
     #[test]
     fn rootless_legacy_has_user_no_gid_no_cgroup() {
-        let config =
-            Config::from_json(&default_config(false, CgroupMode::Legacy), "spec").unwrap();
+        let config = Config::from_json(&default_config(false, CgroupMode::Legacy), "spec").unwrap();
         let linux = config.linux.as_ref().unwrap();
         let types: Vec<&str> = linux.namespaces.iter().map(|n| n.typ.as_str()).collect();
         assert!(types.contains(&"user"));

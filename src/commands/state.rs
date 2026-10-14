@@ -42,7 +42,10 @@ pub fn run(global: &Global, scanned: &Scanned) -> Result<u8> {
 fn state_json(id: &str, info: &liveness::StateInfo, status: &Status) -> String {
     let pid = if info.running { status.pid } else { 0 };
     let mut fields: Vec<String> = Vec::with_capacity(9);
-    fields.push(format!("\"ociVersion\": {}", json::quote(OCI_CONFIG_VERSION)));
+    fields.push(format!(
+        "\"ociVersion\": {}",
+        json::quote(OCI_CONFIG_VERSION)
+    ));
     fields.push(format!("\"id\": {}", json::quote(id)));
     fields.push(format!("\"pid\": {pid}"));
     fields.push(format!("\"status\": {}", json::quote(info.state)));

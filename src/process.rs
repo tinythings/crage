@@ -111,14 +111,7 @@ fn close_range(first: u32, last: u32) -> ChildResult<bool> {
         return Ok(true);
     }
     // SAFETY: `close_range` takes three scalar arguments.
-    let r = unsafe {
-        sys::syscall(
-            sys::SYS_CLOSE_RANGE,
-            first as i64,
-            last as i64,
-            0i64,
-        )
-    };
+    let r = unsafe { sys::syscall(sys::SYS_CLOSE_RANGE, first as i64, last as i64, 0i64) };
     if r < 0 {
         let errno = sys::errno();
         if errno == sys::ENOSYS || errno == sys::EINVAL {
@@ -205,8 +198,7 @@ fn close_scan_proc_fd(keep: &[i32]) -> ChildResult<()> {
         let mut bcount = 0usize;
         // `struct linux_dirent64`: d_ino(8) d_off(8) d_reclen(2) d_type(1) name.
         while off + 20 <= total {
-            let reclen =
-                u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
             if reclen < 20 || off + reclen > total {
                 break;
             }
@@ -301,7 +293,13 @@ fn raw_write(fd: i32, buf: &[u8]) -> std::result::Result<(), i32> {
     let mut off = 0;
     while off < buf.len() {
         // SAFETY: `buf[off..]` is a valid readable slice.
-        let r = unsafe { sys::write(fd, buf[off..].as_ptr() as *const core::ffi::c_void, buf.len() - off) };
+        let r = unsafe {
+            sys::write(
+                fd,
+                buf[off..].as_ptr() as *const core::ffi::c_void,
+                buf.len() - off,
+            )
+        };
         if r < 0 {
             let e = sys::errno();
             if e == sys::EINTR {
@@ -321,7 +319,13 @@ fn raw_read_exact(fd: i32, buf: &mut [u8]) -> std::result::Result<(), i32> {
     let mut off = 0;
     while off < buf.len() {
         // SAFETY: `buf[off..]` is a valid writable slice.
-        let r = unsafe { sys::read(fd, buf[off..].as_mut_ptr() as *mut core::ffi::c_void, buf.len() - off) };
+        let r = unsafe {
+            sys::read(
+                fd,
+                buf[off..].as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() - off,
+            )
+        };
         if r < 0 {
             let e = sys::errno();
             if e == sys::EINTR {
@@ -753,10 +757,8 @@ fn clone_process(
     strategy: CloneStrategy,
 ) -> Result<(i32, bool)> {
     let want_cgroup = cgroup_fd.is_some();
-    let try_clone3 = matches!(
-        strategy,
-        CloneStrategy::ForceClone3 | CloneStrategy::Auto
-    ) && (strategy == CloneStrategy::ForceClone3 || cgroup_fd.is_some());
+    let try_clone3 = matches!(strategy, CloneStrategy::ForceClone3 | CloneStrategy::Auto)
+        && (strategy == CloneStrategy::ForceClone3 || cgroup_fd.is_some());
 
     if try_clone3 {
         let mut args = CloneArgs {
@@ -922,10 +924,7 @@ pub fn spawn_init_inner(
         }
 
         if plan.all_namespaces & CLONE_NEWUSER != 0 && plan.userns_index.is_none() {
-            crate::userns::write_userns_maps(
-                final_pid,
-                setup.and_then(|s| s.userns.as_ref()),
-            )?;
+            crate::userns::write_userns_maps(final_pid, setup.and_then(|s| s.userns.as_ref()))?;
             sync.send_success()?;
         }
 
@@ -959,13 +958,7 @@ pub fn spawn_init_inner(
 
     // ---- child ----
     raw_close(host_fd);
-    child_main(
-        plan,
-        setup,
-        &join_fds,
-        SyncSocket::new(container_fd),
-        entry,
-    )
+    child_main(plan, setup, &join_fds, SyncSocket::new(container_fd), entry)
 }
 
 fn child_fail(sock: &SyncSocket, err: ChildError) -> ! {
@@ -1013,7 +1006,11 @@ fn child_setup(
             }
             // SAFETY: raw open of the host /dev/null, used to detach std streams.
             let dev_null = unsafe {
-                sys::open(b"/dev/null\0".as_ptr() as *const std::os::raw::c_char, O_RDWR, 0)
+                sys::open(
+                    b"/dev/null\0".as_ptr() as *const std::os::raw::c_char,
+                    O_RDWR,
+                    0,
+                )
             };
             (fd, dev_null)
         }
@@ -1368,9 +1365,15 @@ mod tests {
         assert_eq!(buf[0].0, 7);
 
         // Write through the original fd, read through the transferred fd.
-        assert_eq!(unsafe { sys::write(write_fd, b"x".as_ptr() as *const core::ffi::c_void, 1) }, 1);
+        assert_eq!(
+            unsafe { sys::write(write_fd, b"x".as_ptr() as *const core::ffi::c_void, 1) },
+            1
+        );
         let mut one = [0u8; 1];
-        assert_eq!(unsafe { sys::read(buf[0].1, one.as_mut_ptr() as *mut core::ffi::c_void, 1) }, 1);
+        assert_eq!(
+            unsafe { sys::read(buf[0].1, one.as_mut_ptr() as *mut core::ffi::c_void, 1) },
+            1
+        );
         assert_eq!(one[0], b'x');
 
         raw_close(buf[0].1);

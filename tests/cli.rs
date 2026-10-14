@@ -85,7 +85,10 @@ fn unknown_command_exits_one() {
     let out = run(&["bogus"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown command `bogus`"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown command `bogus`"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -180,9 +183,15 @@ fn state_reports_stopped_for_dead_pid() {
     let out = run(&["--root", root, "state", "demo"]);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"status\": \"stopped\""), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"status\": \"stopped\""),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("\"pid\": 0"), "stdout: {stdout}");
-    assert!(stdout.contains("\"ociVersion\": \"1.0.0\""), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"ociVersion\": \"1.0.0\""),
+        "stdout: {stdout}"
+    );
 }
 
 #[test]
@@ -194,8 +203,14 @@ fn state_reports_running_for_legacy_live_pid() {
     let out = run(&["--root", root, "state", "demo"]);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"status\": \"running\""), "stdout: {stdout}");
-    assert!(stdout.contains(&format!("\"pid\": {pid}")), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"status\": \"running\""),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("\"pid\": {pid}")),
+        "stdout: {stdout}"
+    );
 }
 
 #[test]
@@ -259,11 +274,7 @@ struct Bundle {
 }
 
 fn busybox_bundle(name: &str, args: &[&str]) -> Option<Bundle> {
-    busybox_bundle_ns(
-        name,
-        args,
-        r#"[{"type":"user"},{"type":"mount"}]"#,
-    )
+    busybox_bundle_ns(name, args, r#"[{"type":"user"},{"type":"mount"}]"#)
 }
 
 fn busybox_bundle_ns(name: &str, args: &[&str], namespaces: &str) -> Option<Bundle> {
@@ -320,12 +331,7 @@ fn busybox_bundle_full(
 }
 
 fn state_of(b: &Bundle, id: &str) -> String {
-    let out = run(&[
-        "--root",
-        b.run.to_str().unwrap(),
-        "state",
-        id,
-    ]);
+    let out = run(&["--root", b.run.to_str().unwrap(), "state", id]);
     assert_eq!(out.status.code(), Some(0), "state failed: {:?}", out);
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -415,7 +421,14 @@ fn run_terminal_provides_a_tty() {
     // drains output on exit, and does not translate NL to CRLF.
     let Some(b) = busybox_bundle_term(
         "tty1",
-        &["/busybox", "sh", "-c", "echo hello; tty; echo done"],
+        &[
+            "/busybox",
+            "sh",
+            "-c",
+            // `tty(1)` resolves the name via /proc; this bundle mounts no
+            // /proc, so probe isatty(2) on the fds directly instead.
+            "echo hello; [ -t 0 ] && echo stdio_is_a_tty; echo done",
+        ],
         r#"[{"type":"user"},{"type":"mount"}]"#,
     ) else {
         return;
@@ -433,7 +446,7 @@ fn run_terminal_provides_a_tty() {
     assert!(stdout.contains("hello"), "stdout: {stdout:?}");
     assert!(stdout.contains("done"), "stdout not drained: {stdout:?}");
     assert!(
-        stdout.contains("/dev/pts/"),
+        stdout.contains("stdio_is_a_tty"),
         "container stdio is not a tty: {stdout:?}"
     );
     assert!(
@@ -448,7 +461,7 @@ fn run_terminal_forwards_stdin() {
     use std::process::Stdio;
     let Some(b) = busybox_bundle_term(
         "tty2",
-        &["/busybox", "sh", "-c", "cat; echo done"],
+        &["/busybox", "sh", "-c", "/busybox cat; echo done"],
         r#"[{"type":"user"},{"type":"mount"}]"#,
     ) else {
         return;
@@ -467,12 +480,7 @@ fn run_terminal_forwards_stdin() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn crage");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"line1\n")
-        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"line1\n").unwrap();
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "run: {out:?}");
@@ -627,7 +635,11 @@ fn create_terminal_delivers_pty_master() {
         }
         // SAFETY: read into a valid buffer.
         let n = unsafe {
-            sys::read(master, buf.as_mut_ptr() as *mut std::os::raw::c_void, buf.len())
+            sys::read(
+                master,
+                buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                buf.len(),
+            )
         };
         if n <= 0 {
             break;
@@ -672,24 +684,32 @@ fn delete_running_requires_force() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     let id = "f1";
-    assert_eq!(run(&["--root", root, "create", "-b", bundle, id]).status.code(), Some(0));
+    assert_eq!(
+        run(&["--root", root, "create", "-b", bundle, id])
+            .status
+            .code(),
+        Some(0)
+    );
     assert_eq!(run(&["--root", root, "start", id]).status.code(), Some(0));
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // No-force delete of a running (fifo-less) container fails.
     let out = run(&["--root", root, "delete", id]);
-    assert_eq!(out.status.code(), Some(1), "delete without force: {:?}", out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "delete without force: {:?}",
+        out
+    );
 
     // Forced delete succeeds.
-    assert_eq!(run(&["--root", root, "delete", "-f", id]).status.code(), Some(0));
+    assert_eq!(
+        run(&["--root", root, "delete", "-f", id]).status.code(),
+        Some(0)
+    );
     let out = run(&["--root", root, "state", id]);
     assert_eq!(out.status.code(), Some(1));
 }
-
-
-
-
-
 
 // ---- T012 supervision / T013 e2e -----------------------------------------
 
@@ -756,10 +776,20 @@ fn repeated_create_after_delete() {
     let id = "rep1";
     for round in 0..2 {
         let out = run(&["--root", root, "create", "-b", bundle, id]);
-        assert_eq!(out.status.code(), Some(0), "create round {round}: {:?}", out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "create round {round}: {:?}",
+            out
+        );
         assert!(state_of(&b, id).contains("\"status\": \"created\""));
         let out = run(&["--root", root, "delete", "-f", id]);
-        assert_eq!(out.status.code(), Some(0), "delete round {round}: {:?}", out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "delete round {round}: {:?}",
+            out
+        );
         assert_eq!(run(&["--root", root, "state", id]).status.code(), Some(1));
     }
 }
@@ -855,7 +885,9 @@ fn pause_non_running_fails() {
     let id = "pz2";
     // `created` (not started): pause must fail.
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, id]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, id])
+            .status
+            .code(),
         Some(0)
     );
     let out = run(&["--root", root, "pause", id]);
@@ -873,11 +905,15 @@ fn list_quiet_and_json() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "l1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "l1"])
+            .status
+            .code(),
         Some(0)
     );
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "l2"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "l2"])
+            .status
+            .code(),
         Some(0)
     );
 
@@ -906,7 +942,9 @@ fn ps_lists_init_pid() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "ps1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "ps1"])
+            .status
+            .code(),
         Some(0)
     );
     let out = run(&["--root", root, "ps", "ps1"]);
@@ -915,7 +953,14 @@ fn ps_lists_init_pid() {
     assert!(stdout.contains("PID"), "ps output: {stdout}");
     // The init pid must appear.
     let st = std::fs::read_to_string(b.run.join("ps1").join("status")).unwrap();
-    let pid = st.split("\"pid\":").nth(1).unwrap().split(',').next().unwrap().trim();
+    let pid = st
+        .split("\"pid\":")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .trim();
     assert!(stdout.contains(pid), "ps output {stdout} missing pid {pid}");
     let _ = run(&["--root", root, "delete", "-f", "ps1"]);
 }
@@ -928,7 +973,9 @@ fn update_requires_cgroup_and_runs() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "u1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "u1"])
+            .status
+            .code(),
         Some(0)
     );
     // Applying a resource: succeeds only if the controller is delegated; either
@@ -958,7 +1005,9 @@ fn exec_on_created_exits_255() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, "e1"]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, "e1"])
+            .status
+            .code(),
         Some(0)
     );
     let out = run(&["--root", root, "exec", "e1", "/busybox", "echo", "hi"]);
@@ -978,7 +1027,9 @@ fn exec_in_running_container() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "run", "-d", "-b", bundle, "er1"]).status.code(),
+        run(&["--root", root, "run", "-d", "-b", bundle, "er1"])
+            .status
+            .code(),
         Some(0)
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1011,13 +1062,17 @@ fn exec_without_net_namespace_succeeds_unprivileged() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "run", "-d", "-b", bundle, "en1"]).status.code(),
+        run(&["--root", root, "run", "-d", "-b", bundle, "en1"])
+            .status
+            .code(),
         Some(0)
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     // The payload's own exit code must propagate (not the runtime's 255).
-    let out = run(&["--root", root, "exec", "en1", "/busybox", "sh", "-c", "exit 3"]);
+    let out = run(&[
+        "--root", root, "exec", "en1", "/busybox", "sh", "-c", "exit 3",
+    ]);
     assert_eq!(
         out.status.code(),
         Some(3),
@@ -1028,7 +1083,15 @@ fn exec_without_net_namespace_succeeds_unprivileged() {
     // The payload must run from the container rootfs with the container's
     // namespaces: `/busybox` exists there and the container has its own UTS
     // namespace while the host's uts ns differs.
-    let out = run(&["--root", root, "exec", "en1", "/busybox", "echo", "from-container"]);
+    let out = run(&[
+        "--root",
+        root,
+        "exec",
+        "en1",
+        "/busybox",
+        "echo",
+        "from-container",
+    ]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1043,6 +1106,527 @@ fn exec_without_net_namespace_succeeds_unprivileged() {
 
     let _ = run(&["--root", root, "kill", "en1"]);
     let _ = run(&["--root", root, "delete", "-f", "en1"]);
+}
+
+/// CB-B008: containerd-shim-runc-v2 invokes exec as
+/// `crage ... --log <log.json> --log-format json exec --process <process.json> <id>`.
+/// The standalone OCI process document supplies args/env/cwd, and the payload
+/// exit status must propagate (not the runtime's 255).
+#[test]
+fn exec_process_file_matches_shim_invocation() {
+    let Some(b) = busybox_bundle_ns(
+        "execproc",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "xp1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    let log = b._dir.path().join("log.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","echo","from-process"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let out = run(&[
+        "--root",
+        root,
+        "--log",
+        log.to_str().unwrap(),
+        "--log-format",
+        "json",
+        "exec",
+        "--process",
+        spec.to_str().unwrap(),
+        "xp1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "exec --process: {:?}", out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("from-process"),
+        "exec output: {:?}",
+        out
+    );
+
+    // The payload's own exit code propagates through the `--process` path.
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","sh","-c","exit 3"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let out = run(&[
+        "--root",
+        root,
+        "exec",
+        "--process",
+        spec.to_str().unwrap(),
+        "xp1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "payload status: {:?}", out);
+
+    let _ = run(&["--root", root, "kill", "xp1"]);
+    let _ = run(&["--root", root, "delete", "-f", "xp1"]);
+}
+
+/// CB-B008: malformed, missing and unsupported process documents are exec
+/// runtime errors (exit 255 per `cli.md` CLI-4) and are never silently ignored.
+#[test]
+fn exec_process_file_errors_exit_255() {
+    let dir = StateDir::new();
+    let out = run(&["exec", "--process", "/nonexistent/crage-process.json", "x"]);
+    assert_eq!(out.status.code(), Some(255), "missing file: {:?}", out);
+
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, "{not json").unwrap();
+    let out = run(&["exec", "--process", bad.to_str().unwrap(), "x"]);
+    assert_eq!(out.status.code(), Some(255), "malformed: {:?}", out);
+
+    let lsm = dir.path().join("lsm.json");
+    std::fs::write(
+        &lsm,
+        r#"{"cwd":"/","args":["/bin/true"],"apparmorProfile":"unconfined"}"#,
+    )
+    .unwrap();
+    let out = run(&["exec", "--process", lsm.to_str().unwrap(), "x"]);
+    assert_eq!(out.status.code(), Some(255), "unsupported: {:?}", out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("apparmorProfile"),
+        "unsupported setting not named: {stderr}"
+    );
+}
+
+/// CB-B008: `exec --pid-file` publishes the host-visible pid of the exec
+/// payload only after the `execve` gate, and that pid must identify the real
+/// process across the container's PID namespace.
+#[test]
+fn exec_pid_file_identifies_running_payload() {
+    let Some(b) = busybox_bundle_ns(
+        "execpid",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "pp1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","sleep","30"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let pid_file = b._dir.path().join("exec.pid");
+    let log = b._dir.path().join("log.json");
+
+    // containerd-shaped invocation; the payload stays alive until killed.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crage"))
+        .args([
+            "--root",
+            root,
+            "--log",
+            log.to_str().unwrap(),
+            "--log-format",
+            "json",
+            "exec",
+            "--process",
+            spec.to_str().unwrap(),
+            "--pid-file",
+            pid_file.to_str().unwrap(),
+            "pp1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn crage exec");
+
+    // Published only after the payload has exec'd.
+    let mut pid = None;
+    for _ in 0..500 {
+        if let Ok(content) = std::fs::read_to_string(&pid_file) {
+            if let Ok(value) = content.parse::<i32>() {
+                pid = Some(value);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let Some(pid) = pid else {
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "pid file not published: {:?} stderr={}",
+            pid_file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    assert_ne!(pid, child.id() as i32, "published pid is the CLI process");
+
+    // The pid identifies the actual payload...
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).expect("payload cmdline");
+    assert!(
+        cmdline.split(|b| *b == 0).any(|arg| arg == b"sleep"),
+        "pid {pid} is not the exec payload: {:?}",
+        String::from_utf8_lossy(&cmdline)
+    );
+    // ...in the container's PID namespace (host pid + container pid)...
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let nspid = status
+        .lines()
+        .find(|line| line.starts_with("NSpid:"))
+        .expect("payload has an NSpid");
+    let values: Vec<&str> = nspid.split_whitespace().skip(1).collect();
+    assert_eq!(values.len(), 2, "expected host+container pids: {nspid}");
+    assert_ne!(values[0], values[1], "payload not in a PID namespace: {nspid}");
+    assert_ne!(values[1], "1", "payload must not be the init: {nspid}");
+    let payload_ns = std::fs::read_link(format!("/proc/{pid}/ns/pid")).unwrap();
+    let self_ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    assert_ne!(payload_ns, self_ns, "payload is in the host PID namespace");
+
+    // The runtime supervises the published payload: killing it ends the exec.
+    unsafe { sys::kill(pid, sys::SIGKILL) };
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "exec must report the killed payload: {:?}",
+        out.status.code()
+    );
+
+    let _ = run(&["--root", root, "kill", "pp1"]);
+    let _ = run(&["--root", root, "delete", "-f", "pp1"]);
+}
+
+/// CB-B008: a short payload still publishes the pid file and its own exit
+/// status propagates through the `--process --pid-file` path.
+#[test]
+fn exec_pid_file_payload_exit_status() {
+    let Some(b) = busybox_bundle_ns(
+        "execpidexit",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "pe1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","sh","-c","exit 3"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let pid_file = b._dir.path().join("exec.pid");
+    let out = run(&[
+        "--root",
+        root,
+        "exec",
+        "--process",
+        spec.to_str().unwrap(),
+        "--pid-file",
+        pid_file.to_str().unwrap(),
+        "pe1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "payload status: {:?}", out);
+    let content = std::fs::read_to_string(&pid_file).expect("pid file");
+    assert!(
+        content.parse::<i32>().map(|pid| pid > 0).unwrap_or(false),
+        "pid file content: {content:?}"
+    );
+
+    let _ = run(&["--root", root, "kill", "pe1"]);
+    let _ = run(&["--root", root, "delete", "-f", "pe1"]);
+}
+
+/// CB-B008: the exec runtime must directly reap the reparented payload so its
+/// inherited stdio closes and the caller's exec session completes.
+#[test]
+fn exec_pid_file_reparents_payload_and_completes_session() {
+    let Some(b) = busybox_bundle_ns(
+        "execsession",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "ps1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","sleep","30"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let pid_file = b._dir.path().join("exec.pid");
+    let child = Command::new(env!("CARGO_BIN_EXE_crage"))
+        .args([
+            "--root",
+            root,
+            "exec",
+            "--process",
+            spec.to_str().unwrap(),
+            "--pid-file",
+            pid_file.to_str().unwrap(),
+            "ps1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn crage exec");
+    let runtime_pid = child.id() as i32;
+
+    let mut payload_pid = None;
+    for _ in 0..500 {
+        if let Ok(content) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = content.parse::<i32>() {
+                payload_pid = Some(pid);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let payload_pid = payload_pid.expect("pid file was published");
+    let status =
+        std::fs::read_to_string(format!("/proc/{payload_pid}/status")).expect("payload status");
+    let ppid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:\t"))
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    assert_eq!(ppid, Some(runtime_pid), "payload status: {status}");
+
+    // A direct runtime wait reaps the payload and closes the command's stdout
+    // and stderr pipes, so `wait_with_output` must complete promptly.
+    unsafe { sys::kill(payload_pid, sys::SIGKILL) };
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sent.send(child.wait_with_output());
+    });
+    let out = received
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("exec session did not complete")
+        .expect("wait for exec session");
+    assert!(
+        !out.status.success(),
+        "killed payload must fail the exec session: {:?}",
+        out.status.code()
+    );
+    assert!(out.stdout.is_empty(), "unexpected stdout: {:?}", out.stdout);
+
+    let _ = run(&["--root", root, "kill", "ps1"]);
+    let _ = run(&["--root", root, "delete", "-f", "ps1"]);
+}
+
+/// CB-B008: a pre-exec setup failure must never publish a pid file.
+#[test]
+fn exec_pid_file_setup_failure_leaves_no_file() {
+    let Some(b) = busybox_bundle_ns(
+        "execpidfail",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "pf1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    // uid/gid 65534 is unmapped in this rootless single-mapping bundle, so
+    // credentials fail before the readiness byte.
+    let spec = b._dir.path().join("process.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":65534,"gid":65534},"args":["/busybox","true"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let pid_file = b._dir.path().join("exec.pid");
+    let out = run(&[
+        "--root",
+        root,
+        "exec",
+        "--process",
+        spec.to_str().unwrap(),
+        "--pid-file",
+        pid_file.to_str().unwrap(),
+        "pf1",
+    ]);
+    assert_eq!(out.status.code(), Some(255), "setup failure: {:?}", out);
+    assert!(
+        !pid_file.exists(),
+        "pid file published on setup failure: {:?}",
+        pid_file
+    );
+
+    let _ = run(&["--root", root, "kill", "pf1"]);
+    let _ = run(&["--root", root, "delete", "-f", "pf1"]);
+}
+
+/// CB-B008: a successful pre-exec setup followed by `execve` failure exits 255
+/// and must not publish a pid file.
+#[test]
+fn exec_pid_file_execve_failure_leaves_no_file() {
+    let Some(b) = busybox_bundle_ns(
+        "execpidnobin",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "pb1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/nonexistent/crage-exec-binary"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let pid_file = b._dir.path().join("exec.pid");
+    let out = run(&[
+        "--root",
+        root,
+        "exec",
+        "--process",
+        spec.to_str().unwrap(),
+        "--pid-file",
+        pid_file.to_str().unwrap(),
+        "pb1",
+    ]);
+    assert_eq!(out.status.code(), Some(255), "execve failure: {:?}", out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("execve"), "stderr: {stderr}");
+    assert!(
+        !pid_file.exists(),
+        "pid file published on execve failure: {:?}",
+        pid_file
+    );
+
+    let _ = run(&["--root", root, "kill", "pb1"]);
+    let _ = run(&["--root", root, "delete", "-f", "pb1"]);
+}
+
+/// CB-B008: invalid or unwritable pid-file destinations fail the exec (255),
+/// abort the just-started payload, and leave no pid file or temporary behind.
+#[test]
+fn exec_pid_file_invalid_destination_fails() {
+    let Some(b) = busybox_bundle_ns(
+        "execpidbad",
+        &["/busybox", "sleep", "30"],
+        r#"[{"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"uts"},{"type":"ipc"}]"#,
+    ) else {
+        return;
+    };
+    let root = b.run.to_str().unwrap();
+    let bundle = b.bundle.to_str().unwrap();
+    assert_eq!(
+        run(&["--root", root, "run", "-d", "-b", bundle, "pd1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let spec = b._dir.path().join("process.json");
+    std::fs::write(
+        &spec,
+        r#"{"terminal":false,"user":{"uid":0,"gid":0},"args":["/busybox","sleep","30"],"env":["PATH=/"],"cwd":"/","noNewPrivileges":false}"#,
+    )
+    .unwrap();
+    let exec = |pid_file: &str| {
+        run(&[
+            "--root",
+            root,
+            "exec",
+            "--process",
+            spec.to_str().unwrap(),
+            "--pid-file",
+            pid_file,
+            "pd1",
+        ])
+    };
+
+    // Missing parent directory.
+    let missing = b._dir.path().join("no-such-dir/exec.pid");
+    let out = exec(missing.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(255), "missing dir: {:?}", out);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pid file"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!missing.exists());
+
+    // Target is a directory: publication must fail and the temp must be gone.
+    let dir_target = b._dir.path().join("piddir");
+    std::fs::create_dir(&dir_target).unwrap();
+    let out = exec(dir_target.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(255), "dir target: {:?}", out);
+    assert!(dir_target.is_dir(), "target directory was replaced");
+    assert!(
+        !b._dir.path().join(".piddir").exists(),
+        "temporary pid file left behind"
+    );
+
+    // Unwritable parent directory (root bypasses permission checks).
+    // SAFETY: `geteuid` is always safe.
+    if unsafe { sys::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = b._dir.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let target = ro.join("exec.pid");
+        let out = exec(target.to_str().unwrap());
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(out.status.code(), Some(255), "unwritable dir: {:?}", out);
+        assert!(!target.exists());
+    }
+
+    let _ = run(&["--root", root, "kill", "pd1"]);
+    let _ = run(&["--root", root, "delete", "-f", "pd1"]);
 }
 
 // ---- Executable isolation (security/CVE-2019-5736.md, T025) ---------------
@@ -1221,8 +1805,10 @@ fn create_reexecutes_from_sealed_image() {
     };
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
-    let Some(t) = strace_crage(&["--root", root, "create", "-b", bundle, "iso-c"], "memfd_create,execveat")
-    else {
+    let Some(t) = strace_crage(
+        &["--root", root, "create", "-b", bundle, "iso-c"],
+        "memfd_create,execveat",
+    ) else {
         return;
     };
     assert!(
@@ -1240,12 +1826,16 @@ fn exec_reexecutes_before_joining_namespaces() {
     let root = b.run.to_str().unwrap();
     let bundle = b.bundle.to_str().unwrap();
     assert_eq!(
-        run(&["--root", root, "run", "-d", "-b", bundle, "iso-e"]).status.code(),
+        run(&["--root", root, "run", "-d", "-b", bundle, "iso-e"])
+            .status
+            .code(),
         Some(0)
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let Some(t) = strace_crage(&["--root", root, "exec", "iso-e", "/busybox", "true"], "memfd_create,execveat")
-    else {
+    let Some(t) = strace_crage(
+        &["--root", root, "exec", "iso-e", "/busybox", "true"],
+        "memfd_create,execveat",
+    ) else {
         let _ = run(&["--root", root, "delete", "-f", "iso-e"]);
         return;
     };
@@ -1295,7 +1885,9 @@ fn delete_removes_container_cgroup() {
     let cgdir = cg.join(id);
 
     assert_eq!(
-        run(&["--root", root, "create", "-b", bundle, id]).status.code(),
+        run(&["--root", root, "create", "-b", bundle, id])
+            .status
+            .code(),
         Some(0)
     );
     assert!(cgdir.is_dir(), "cgroup dir not created: {cgdir:?}");
